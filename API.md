@@ -15,7 +15,7 @@ All routes are prefixed `/v1` and require `Authorization: Bearer <api_key>` — 
 | `GET` | `/v1/:collection_id/:tenant_id/files?prefix_path=&maximum_depth=&include_hidden_files=&file_name_starts_with=&file_paths=&include_date_from=&include_date_to=&include_date_type=&apply_order_index=&implicit_order_default_index=&page=&per_page=` | List tracked files as a tree; optional `apply_order_index` (default `false`) orders every level by that directory's stored file order index, and optional `implicit_order_default_index` (a number, unset by default) sets the index an entry the order index does not name is treated as holding — `0` or `-1` lifts every unordered entry *above* the ordered ones, unset leaves them behind them; optional `prefix_path` scopes the listing to a sub-directory (e.g. `?prefix_path=/docs`); optional `maximum_depth` limits how many directory levels deep the listing goes; optional `include_hidden_files` (default `false`) includes dot-prefixed entries; optional `file_name_starts_with` narrows the listing to files *and directories* whose leaf name begins with the given prefix, case-insensitively (a matched directory brings its contents along); it accepts either a bare string or a JSON-array string of prefixes (e.g. `?file_name_starts_with=["intro", "readme"]`), matching an entry whose name begins with *any* of them; optional `file_paths` selects exactly the paths it names instead (same two spellings, each path relative to `prefix_path`, a path the repository does not hold simply absent from the result) and must not be combined with `file_name_starts_with`; optional `include_date_from`/`include_date_to` (RFC 3339 date-times) narrow the listing to files whose git date falls in the half-open window `[from, to)`, and `include_date_type` (`updated` default, or `created`) selects which date is compared; `page`/`per_page` paginate over the root-level entries of the listing (default 100, max 500) |
 | `GET` | `/v1/:collection_id/:tenant_id/count/files?prefix_path=&maximum_depth=&include_hidden_files=&restrict_file_extensions=` | Count files and directories; `prefix_path`, `maximum_depth`, and `include_hidden_files` carry the same semantics as on the file listing route; optional `restrict_file_extensions` (a stringified JSON array, e.g. `["md", "mdx"]`) narrows the file count to files with one of those extensions |
 | `GET` | `/v1/:collection_id/:tenant_id/files/*path?seek_from_line_starts_with=&seek_to_line_starts_with=&seek_lines_maximum=&include_updated_at=&include_created_at=` | Read file content, plus its `position` in its parent directory's file order index (`-1` when unlisted); optional `seek_*` parameters narrow the response to a line window (see below); optional `include_updated_at` / `include_created_at` (default `false`) add the file's last-change and creation dates, read from its history and following moves back to its creation |
-| `POST` | `/v1/:collection_id/:tenant_id/batch/files/read` | Batch-read several files in one request, with an optional shared seek window (overridable per file) and the optional `include_updated_at` / `include_created_at` body flags of the single read route; capped by `limits.batch_read_maximum_files` |
+| `POST` | `/v1/:collection_id/:tenant_id/batch/files/read` | Batch-read several files in one request, with an optional shared seek window (overridable per file) and an optional `include` object adding each file's `updated_at` / `created_at` as on the single read route; capped by `limits.batch_read_maximum_files` |
 | `HEAD` | `/v1/:collection_id/:tenant_id/files/*path?check_prefix_path=` | Check that a file exists (`200` or `404`, no body); optional `check_prefix_path` (default `false`) makes a folder at that path count as existing too |
 | `PUT` | `/v1/:collection_id/:tenant_id/files/*path` | Create or update a file |
 | `DELETE` | `/v1/:collection_id/:tenant_id/files/*path` | Delete a file; the optional body flag `allow_prefix_path_recurse` (default `false`) lets the path name a folder instead, deleting every file beneath it recursively in one commit |
@@ -216,14 +216,16 @@ One assumption the `create` direction makes about the receiver: since its replay
     "to_line_starts_with": ["$seek_from_line_starts_with"],
     "lines_maximum": 20
   },
-  "include_updated_at": true,
-  "include_created_at": true
+  "include": {
+    "updated_at": true,
+    "created_at": true
+  }
 }
 ```
 
 `files` is required: 1 to `limits.batch_read_maximum_files` entries (more is a `400`). Each entry is polymorphic: either a bare path string, or an object `{ "path": "...", "seek": { ... } }` with an optional per-file seek. Paths (whichever spelling) are validated with the same rules as the single read route's `*path`, and must be unique after sanitisation (duplicates are a `400`). The root-level `seek` is optional and applies the same line window to every file; an entry-level `seek`, when present, *replaces* the root-level one for that file entirely (no field-by-field merge — an entry `seek` of `{ "lines_maximum": 10 }` carries no `from`/`to` filters even if the root `seek` sets them). Both seek objects share the same format: the fields carry the exact semantics of the read route's `seek_*` query parameters, but as native JSON arrays and without the `seek_` prefix (they already nest under `seek`). Exactly like the query parameter, `to_line_starts_with` also accepts the bare string `"$seek_from_line_starts_with"` as a shorthand for an array holding only the meta operator — that is the only bare string allowed (any other must be array-wrapped, else `400`); the meta value is also usable as an array element.
 
-`include_updated_at` and `include_created_at` are optional booleans (default `false`) carrying the exact meaning of the single read route's parameters of the same name, as body keys since this route takes its options in the body. They apply to every file found and add `updated_at` / `created_at` at the end of its slot. All the files of a batch are dated by **one** history walk, which ends once every file is settled, so a batch costs what its oldest answer costs rather than one walk per file — with `include_created_at`, that is the creation of the oldest file in the batch.
+The root-level `include` object is optional. Its two optional booleans, `updated_at` and `created_at` (each default `false`), carry the exact meaning of the single read route's `include_updated_at` / `include_created_at` query parameters, nested and without the `include_` prefix the same way `seek` holds the `seek_*` filters. They apply to every file found and add `updated_at` / `created_at` at the end of its slot. All the files of a batch are dated by **one** history walk, which ends once every file is settled, so a batch costs what its oldest answer costs rather than one walk per file — with `created_at`, that is the creation of the oldest file in the batch.
 
 ### Response shapes
 
@@ -390,7 +392,7 @@ Each key is present only when its parameter is `true`, so a response without the
 }
 ```
 
-With `include_updated_at` / `include_created_at`, each found slot ends with the dates asked for, exactly as on the single read route (a `null` slot stays `null`):
+With `include.updated_at` / `include.created_at`, each found slot ends with the dates asked for, exactly as on the single read route (a `null` slot stays `null`):
 ```json
 { "path": "docs/a.md", "content": "# A", "updated_at": "2026-06-18T09:30:00Z", "created_at": "2026-06-16T10:00:00Z" }
 ```

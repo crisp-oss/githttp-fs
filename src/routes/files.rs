@@ -120,14 +120,24 @@ pub struct CountFilesQuery {
 
 /// Body of the batch read endpoint: the entries to read, plus an optional
 /// seek window applied to every file that does not carry its own (see
-/// `seek.rs` for the field formats), and the same two opt-in history dates
-/// as the single read route, applied to every file found.
+/// `seek.rs` for the field formats), and the opt-in history dates applied
+/// to every file found, nested under `include` the way the seek window is
+/// nested under `seek`.
 #[derive(Deserialize)]
 pub struct BatchReadFilesRequest {
     pub files: Vec<BatchReadFileRequest>,
     pub seek: Option<SeekBody>,
-    pub include_updated_at: Option<bool>,
-    pub include_created_at: Option<bool>,
+    pub include: Option<BatchReadIncludeBody>,
+}
+
+/// The batch read `include` object: the single read route's
+/// `include_updated_at` / `include_created_at` query parameters as JSON
+/// booleans, without the `include_` prefix since they already nest under
+/// `"include"` (the same convention `SeekBody` follows for `seek_*`).
+#[derive(Default, Deserialize)]
+pub struct BatchReadIncludeBody {
+    pub updated_at: Option<bool>,
+    pub created_at: Option<bool>,
 }
 
 /// One entry of the batch read `files` array: either a bare path string,
@@ -759,8 +769,8 @@ pub async fn read_file(
 /// when that path does not exist (or is a folder). Each entry is a bare
 /// path string or a `{ path, seek? }` object; an optional request-level
 /// `seek` object applies the same line window to every file, and an
-/// entry-level `seek` replaces it for that file. Optional
-/// `include_updated_at` / `include_created_at` (default `false`) add each
+/// entry-level `seek` replaces it for that file. An optional `include`
+/// object (`updated_at` / `created_at`, each default `false`) adds each
 /// found file's history dates at the end of its slot, all resolved by one
 /// shared walk.
 ///
@@ -833,9 +843,10 @@ pub async fn batch_read_files(
         file_reads.push((file_path, seek));
     }
 
+    let include = body.include.unwrap_or_default();
     let dates = git::FileDateOptions {
-        updated: body.include_updated_at.unwrap_or(false),
-        created: body.include_created_at.unwrap_or(false),
+        updated: include.updated_at.unwrap_or(false),
+        created: include.created_at.unwrap_or(false),
     };
 
     tracing::debug!(collection_id = %collection_id, tenant_id = %tenant_id, count = file_reads.len(), seek = ?global_seek, dates = ?dates, "handling batch read files request");
