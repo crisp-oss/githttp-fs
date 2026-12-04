@@ -151,6 +151,20 @@ impl BatchReadFileRequest {
     }
 }
 
+/// Query parameters for the single-file read route: the three `seek_*`
+/// line-window filters (the same fields as [`SeekOptions`], which they are
+/// handed to) and the two opt-in history dates. The dates default to off
+/// because neither is held by any tree object: each one walks commits from
+/// HEAD.
+#[derive(Deserialize)]
+pub struct ReadFileQuery {
+    pub seek_from_line_starts_with: Option<String>,
+    pub seek_to_line_starts_with: Option<String>,
+    pub seek_lines_maximum: Option<usize>,
+    pub include_updated_at: Option<bool>,
+    pub include_created_at: Option<bool>,
+}
+
 /// Query parameters for the existence endpoint.
 #[derive(Deserialize)]
 pub struct FileExistsQuery {
@@ -640,18 +654,33 @@ fn parse_restrict_file_extensions(raw: &str) -> Result<Vec<String>, AppError> {
 /// line window — see `seek.rs` for the exact semantics and accepted
 /// formats. The seek runs inside the git read so it can scan the blob as a
 /// line stream instead of decoding it whole.
+///
+/// Optional `include_updated_at` / `include_created_at` (default `false`)
+/// add the file's `updated_at` and `created_at` dates, read from commit
+/// history (a move is followed back to the file's creation). Each key is
+/// present in the response only when asked for.
 pub async fn read_file(
     State(state): State<AppState>,
     Path((collection_id, tenant_id, file_path)): Path<(String, String, String)>,
-    Query(seek): Query<SeekOptions>,
+    Query(query): Query<ReadFileQuery>,
 ) -> Result<impl IntoResponse, AppError> {
     let collection_id = validate::collection_id(&collection_id)?.to_string();
     let tenant_id = validate::tenant_id(&tenant_id)?.to_string();
     let file_path = validate::file_path(&file_path)?.to_string();
 
-    let seek = seek.parse()?;
+    let seek = SeekOptions {
+        seek_from_line_starts_with: query.seek_from_line_starts_with,
+        seek_to_line_starts_with: query.seek_to_line_starts_with,
+        seek_lines_maximum: query.seek_lines_maximum,
+    }
+    .parse()?;
 
-    tracing::debug!(collection_id = %collection_id, tenant_id = %tenant_id, path = %file_path, seek = ?seek, "handling read file request");
+    let dates = git::FileDateOptions {
+        updated: query.include_updated_at.unwrap_or(false),
+        created: query.include_created_at.unwrap_or(false),
+    };
+
+    tracing::debug!(collection_id = %collection_id, tenant_id = %tenant_id, path = %file_path, seek = ?seek, dates = ?dates, "handling read file request");
 
     let repo_path = state
         .config
@@ -664,15 +693,33 @@ pub async fn read_file(
     let tenant_id_for_task = tenant_id.clone();
 
     let file = run_tenant_read(&repo_path.clone(), &tenant_id, move || {
-        git::GitFiles::read_file(&repo_path, &tenant_id_for_task, &file_path_for_task, &seek)
+        git::GitFiles::read_file(
+            &repo_path,
+            &tenant_id_for_task,
+            &file_path_for_task,
+            &seek,
+            dates,
+        )
     })
     .await?;
 
-    Ok(Json(json!({
+    let mut response = json!({
         "path": file_path,
         "content": file.content,
         "position": file.position,
-    })))
+    });
+
+    // Present only when asked for, so a response without the flags stays
+    // byte-for-byte what it has always been.
+    if dates.updated {
+        response["updated_at"] = json!(file.updated_at);
+    }
+
+    if dates.created {
+        response["created_at"] = json!(file.created_at);
+    }
+
+    Ok(Json(response))
 }
 
 /// POST /:collection_id/:tenant_id/batch/files/read

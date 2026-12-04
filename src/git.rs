@@ -162,10 +162,37 @@ pub enum OrderPosition {
 /// It is reported unconditionally because a client rendering one file usually
 /// needs to know where it belongs among its siblings, and the cost is one small
 /// blob read, paid only when the parent directory actually has an index.
+///
+/// `updated_at` and `created_at` are resolved only when the caller opts in
+/// (see [`FileDateOptions`]), because each one walks commit history rather
+/// than reading a tree; `None` means "not asked for".
 #[derive(Debug)]
 pub struct FileRead {
     pub content: String,
     pub position: i64,
+    pub updated_at: Option<DateTime<Utc>>,
+    pub created_at: Option<DateTime<Utc>>,
+}
+
+/// Which history dates a single-file read resolves. Both default to off: a
+/// date is not in any tree object, so answering it means walking commits
+/// from HEAD — back to the last touch for `updated`, and back to the
+/// commit that created the file (following moves) for `created`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FileDateOptions {
+    pub updated: bool,
+    pub created: bool,
+}
+
+/// How one commit touched a file, as seen while walking history backward
+/// under the file's name at that point of the walk.
+enum FileTouch {
+    /// Modified, or deleted, under the tracked name.
+    Changed,
+    /// Introduced under the tracked name: created by this commit when
+    /// `renamed_from` is `None`, otherwise moved here from that older path,
+    /// which the walk follows from then on.
+    Introduced { renamed_from: Option<String> },
 }
 
 /// What a path resolves to in HEAD's tree. Answered from tree objects alone
@@ -2828,11 +2855,16 @@ impl GitFiles {
     /// The file's position in its parent directory's order index travels with
     /// the content (see [`FileRead`]), so a caller reading one file learns where
     /// it sits among its siblings without a second request.
+    ///
+    /// `dates` opts into the file's `updated_at` / `created_at`, resolved by
+    /// [`GitCommits::file_dates`] after the content is read, so a missing
+    /// file still answers its 404 without walking any history.
     pub fn read_file(
         repo_path: &Path,
         tenant_id: &str,
         file_path: &str,
         seek: &SeekFilter,
+        dates: FileDateOptions,
     ) -> Result<FileRead, AppError> {
         tracing::debug!(tenant_id = %tenant_id, path = %file_path, "reading file");
 
@@ -2859,7 +2891,18 @@ impl GitFiles {
         let (directory, name) = order::split_parent(file_path);
         let position = GitOrder::entry_position(&repo, &head_tree, directory, name);
 
-        Ok(FileRead { content, position })
+        let (updated_at, created_at) = if dates.updated || dates.created {
+            GitCommits::file_dates(&repo, file_path, dates)?
+        } else {
+            (None, None)
+        };
+
+        Ok(FileRead {
+            content,
+            position,
+            updated_at,
+            created_at,
+        })
     }
 
     /// Reads several files from HEAD's tree in one repository pass. The
@@ -4833,15 +4876,11 @@ impl GitCommits {
     /// Pagination is applied after matching: we collect up to
     /// `(page-1)*per_page + per_page + 1` matching commits, then slice.
     ///
-    /// How the walk stays cheap: for each commit, two O(path depth) tree
-    /// lookups (does the file exist in this commit? in its parent? same
-    /// oid?) decide whether the commit touched the file. This answers the
-    /// overwhelmingly common "untouched" case without ever loading content.
-    /// Only when a commit *introduced* the path (present in commit, absent
-    /// in parent) is a full rename-detecting diff computed, to distinguish
-    /// "created here" from "renamed from an older path" — and in the rename
-    /// case, `current_path` is rewritten so the walk keeps following the
-    /// file under its previous name.
+    /// How the walk stays cheap is [`Self::file_touch`]'s concern: it
+    /// classifies each commit, and in the rename case `current_path` is
+    /// rewritten so the walk keeps following the file under its previous
+    /// name. [`Self::file_dates`] shares that classification, so a file's
+    /// dates on the read route agree with this list.
     fn list_commits_by_file(
         repo_path: &Path,
         tenant_id: &str,
@@ -4889,83 +4928,33 @@ impl GitCommits {
                 Err(_) => continue,
             };
 
-            let commit_tree = match commit.tree() {
-                Ok(t) => t,
-                Err(_) => continue,
+            let Some(touch) = Self::file_touch(&repo, &commit, &current_path) else {
+                continue;
             };
 
-            // For the root commit there is no parent tree to diff against — the
-            // file is "created" here if it exists in the tree under the current name.
-            let (is_match, rename_from) = if commit.parent_count() == 0 {
-                let exists = commit_tree.get_path(Path::new(&current_path)).is_ok();
+            tracing::trace!(
+                tenant_id = %tenant_id,
+                sha = %commit.id(),
+                path = %current_path,
+                "commit matched file path filter"
+            );
 
-                tracing::trace!(
-                    tenant_id = %tenant_id,
-                    sha = %commit.id(),
-                    path = %current_path,
-                    exists = exists,
-                    "checking root commit for file"
-                );
+            matching.push(CommitSummary {
+                sha: commit.id().to_string(),
+                message: commit.message().unwrap_or("").to_string(),
+                author: CommitAuthor {
+                    name: commit.author().name().unwrap_or("").to_string(),
+                    email: commit.author().email().unwrap_or("").to_string(),
+                },
+                committed_at: GitUtils::timestamp_from_git_time(commit.time()),
+                statistics: None,
+            });
 
-                (exists, None)
-            } else {
-                let parent_tree = match commit.parent(0).and_then(|p| p.tree()) {
-                    Ok(t) => t,
-                    Err(_) => continue,
-                };
-
-                // Two O(path depth) tree lookups decide whether this commit
-                // touched the file at all. A rename-detecting diff (which loads
-                // blob contents to score similarity) is only computed for the
-                // rare commit that introduced the file under its current name.
-                let commit_entry = commit_tree.get_path(Path::new(&current_path)).ok();
-                let parent_entry = parent_tree.get_path(Path::new(&current_path)).ok();
-
-                match (commit_entry, parent_entry) {
-                    // Untouched by this commit — the overwhelmingly common case.
-                    (Some(in_commit), Some(in_parent))
-                        if in_commit.id() == in_parent.id()
-                            && in_commit.filemode() == in_parent.filemode() =>
-                    {
-                        (false, None)
-                    }
-                    // Modified in this commit.
-                    (Some(_), Some(_)) => (true, None),
-                    // Deleted by this commit (the file was re-created later).
-                    (None, Some(_)) => (true, None),
-                    // Not present under this name on either side.
-                    (None, None) => (false, None),
-                    // Introduced by this commit — either created, or renamed
-                    // from an older path that must be followed backward.
-                    (Some(_), None) => (
-                        true,
-                        Self::rename_source(&repo, &parent_tree, &commit_tree, &current_path),
-                    ),
-                }
-            };
-
-            if is_match {
-                tracing::trace!(
-                    tenant_id = %tenant_id,
-                    sha = %commit.id(),
-                    path = %current_path,
-                    "commit matched file path filter"
-                );
-
-                matching.push(CommitSummary {
-                    sha: commit.id().to_string(),
-                    message: commit.message().unwrap_or("").to_string(),
-                    author: CommitAuthor {
-                        name: commit.author().name().unwrap_or("").to_string(),
-                        email: commit.author().email().unwrap_or("").to_string(),
-                    },
-                    committed_at: GitUtils::timestamp_from_git_time(commit.time()),
-                    statistics: None,
-                });
-
-                if let Some(old_name) = rename_from {
-                    current_path = old_name;
-                }
+            if let FileTouch::Introduced {
+                renamed_from: Some(old_name),
+            } = touch
+            {
+                current_path = old_name;
             }
         }
 
@@ -5000,6 +4989,139 @@ impl GitCommits {
         );
 
         Ok((commits, has_more))
+    }
+
+    /// Decides whether `commit` touched the file known as `current_path` at
+    /// this point of a backward walk, and how. `None` means untouched — or a
+    /// commit whose trees cannot be read, which a history walk skips.
+    ///
+    /// Two O(path depth) tree lookups answer the overwhelmingly common
+    /// "untouched" case without loading any content. Only a commit that
+    /// *introduced* the path (present in the commit, absent in its parent)
+    /// pays for a rename-detecting diff, to tell "created here" from "moved
+    /// here from an older path". The root commit has no parent: a file
+    /// present in it was created by it.
+    fn file_touch(
+        repo: &Repository,
+        commit: &git2::Commit<'_>,
+        current_path: &str,
+    ) -> Option<FileTouch> {
+        let commit_tree = commit.tree().ok()?;
+
+        if commit.parent_count() == 0 {
+            let exists = commit_tree.get_path(Path::new(current_path)).is_ok();
+
+            tracing::trace!(
+                sha = %commit.id(),
+                path = %current_path,
+                exists = exists,
+                "checking root commit for file"
+            );
+
+            return exists.then_some(FileTouch::Introduced { renamed_from: None });
+        }
+
+        let parent_tree = commit.parent(0).and_then(|parent| parent.tree()).ok()?;
+
+        let commit_entry = commit_tree.get_path(Path::new(current_path)).ok();
+        let parent_entry = parent_tree.get_path(Path::new(current_path)).ok();
+
+        match (commit_entry, parent_entry) {
+            // Untouched by this commit — the overwhelmingly common case.
+            (Some(in_commit), Some(in_parent))
+                if in_commit.id() == in_parent.id()
+                    && in_commit.filemode() == in_parent.filemode() =>
+            {
+                None
+            }
+            // Modified in this commit.
+            (Some(_), Some(_)) => Some(FileTouch::Changed),
+            // Deleted by this commit (the file was re-created later).
+            (None, Some(_)) => Some(FileTouch::Changed),
+            // Not present under this name on either side.
+            (None, None) => None,
+            // Introduced by this commit — either created, or renamed from an
+            // older path that must be followed backward.
+            (Some(_), None) => Some(FileTouch::Introduced {
+                renamed_from: Self::rename_source(repo, &parent_tree, &commit_tree, current_path),
+            }),
+        }
+    }
+
+    /// Resolves a file's `updated_at` (the most recent commit that touched
+    /// it, a move to its current path included) and `created_at` (the commit
+    /// that created it, followed backward through every move), each only
+    /// when `dates` asks for it. Returned as `(updated_at, created_at)`.
+    ///
+    /// One newest-first walk from HEAD answers both, using the same
+    /// per-commit classification as the commit list's `file_path` filter
+    /// ([`Self::file_touch`]), so these dates always agree with the first
+    /// and last entries of that list. It stops as early as it can: at the
+    /// first touch when only `updated_at` is wanted, and at the creating
+    /// commit otherwise — which is the *latest* creation when the path was
+    /// deleted and created again, since that is when this file began.
+    ///
+    /// The caller has already found the file in HEAD's tree, so the walk
+    /// always finds both commits; `None` is returned only for a date that
+    /// was not asked for (or a history whose commits cannot be read).
+    pub fn file_dates(
+        repo: &Repository,
+        file_path: &str,
+        dates: FileDateOptions,
+    ) -> Result<(Option<DateTime<Utc>>, Option<DateTime<Utc>>), AppError> {
+        tracing::debug!(path = %file_path, updated = dates.updated, created = dates.created, "resolving file dates");
+
+        let mut revwalk = repo.revwalk()?;
+
+        revwalk.push_head()?;
+        revwalk.set_sorting(Sort::TIME | Sort::TOPOLOGICAL)?;
+
+        let mut current_path = file_path.to_string();
+        let mut updated_at = None;
+        let mut created_at = None;
+        let mut walked: usize = 0;
+
+        for oid_result in revwalk {
+            let Ok(oid) = oid_result else {
+                continue;
+            };
+            let Ok(commit) = repo.find_commit(oid) else {
+                continue;
+            };
+
+            walked += 1;
+
+            let Some(touch) = Self::file_touch(repo, &commit, &current_path) else {
+                continue;
+            };
+
+            let committed_at = GitUtils::timestamp_from_git_time(commit.time());
+
+            if dates.updated && updated_at.is_none() {
+                updated_at = Some(committed_at);
+            }
+
+            if let FileTouch::Introduced { renamed_from } = touch {
+                match renamed_from {
+                    Some(old_name) => current_path = old_name,
+                    None => {
+                        if dates.created {
+                            created_at = Some(committed_at);
+                        }
+
+                        break;
+                    }
+                }
+            }
+
+            if !dates.created && updated_at.is_some() {
+                break;
+            }
+        }
+
+        tracing::debug!(path = %file_path, walked = walked, updated_at = ?updated_at, created_at = ?created_at, "file dates resolved");
+
+        Ok((updated_at, created_at))
     }
 
     /// Runs a rename-detecting diff of a single commit and returns the prior

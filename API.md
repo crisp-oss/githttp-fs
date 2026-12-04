@@ -14,7 +14,7 @@ All routes are prefixed `/v1` and require `Authorization: Bearer <api_key>` — 
 | `DELETE` | `/v1/:collection_id/:tenant_id` | Delete entire tenant repository |
 | `GET` | `/v1/:collection_id/:tenant_id/files?prefix_path=&maximum_depth=&include_hidden_files=&file_name_starts_with=&file_paths=&include_date_from=&include_date_to=&include_date_type=&apply_order_index=&implicit_order_default_index=&page=&per_page=` | List tracked files as a tree; optional `apply_order_index` (default `false`) orders every level by that directory's stored file order index, and optional `implicit_order_default_index` (a number, unset by default) sets the index an entry the order index does not name is treated as holding — `0` or `-1` lifts every unordered entry *above* the ordered ones, unset leaves them behind them; optional `prefix_path` scopes the listing to a sub-directory (e.g. `?prefix_path=/docs`); optional `maximum_depth` limits how many directory levels deep the listing goes; optional `include_hidden_files` (default `false`) includes dot-prefixed entries; optional `file_name_starts_with` narrows the listing to files *and directories* whose leaf name begins with the given prefix, case-insensitively (a matched directory brings its contents along); it accepts either a bare string or a JSON-array string of prefixes (e.g. `?file_name_starts_with=["intro", "readme"]`), matching an entry whose name begins with *any* of them; optional `file_paths` selects exactly the paths it names instead (same two spellings, each path relative to `prefix_path`, a path the repository does not hold simply absent from the result) and must not be combined with `file_name_starts_with`; optional `include_date_from`/`include_date_to` (RFC 3339 date-times) narrow the listing to files whose git date falls in the half-open window `[from, to)`, and `include_date_type` (`updated` default, or `created`) selects which date is compared; `page`/`per_page` paginate over the root-level entries of the listing (default 100, max 500) |
 | `GET` | `/v1/:collection_id/:tenant_id/count/files?prefix_path=&maximum_depth=&include_hidden_files=&restrict_file_extensions=` | Count files and directories; `prefix_path`, `maximum_depth`, and `include_hidden_files` carry the same semantics as on the file listing route; optional `restrict_file_extensions` (a stringified JSON array, e.g. `["md", "mdx"]`) narrows the file count to files with one of those extensions |
-| `GET` | `/v1/:collection_id/:tenant_id/files/*path?seek_from_line_starts_with=&seek_to_line_starts_with=&seek_lines_maximum=` | Read file content, plus its `position` in its parent directory's file order index (`-1` when unlisted); optional `seek_*` parameters narrow the response to a line window (see below) |
+| `GET` | `/v1/:collection_id/:tenant_id/files/*path?seek_from_line_starts_with=&seek_to_line_starts_with=&seek_lines_maximum=&include_updated_at=&include_created_at=` | Read file content, plus its `position` in its parent directory's file order index (`-1` when unlisted); optional `seek_*` parameters narrow the response to a line window (see below); optional `include_updated_at` / `include_created_at` (default `false`) add the file's last-change and creation dates, read from its history and following moves back to its creation |
 | `POST` | `/v1/:collection_id/:tenant_id/batch/files/read` | Batch-read several files in one request, with an optional shared seek window (overridable per file); capped by `limits.batch_read_maximum_files` |
 | `HEAD` | `/v1/:collection_id/:tenant_id/files/*path?check_prefix_path=` | Check that a file exists (`200` or `404`, no body); optional `check_prefix_path` (default `false`) makes a folder at that path count as existing too |
 | `PUT` | `/v1/:collection_id/:tenant_id/files/*path` | Create or update a file |
@@ -358,6 +358,23 @@ Three optional, combinable `seek_*` query parameters narrow `content` to a line 
 - `seek_lines_maximum` — caps the window to this many lines, counted from the window's first line (line 0, or the `seek_from_line_starts_with` match if set). Must be at least 1; `0` returns `400`.
 
 Filters resolve in that order: from → to → maximum.
+
+Two optional boolean query parameters add the file's history dates to the response, each as an RFC 3339 date-time:
+
+- `include_updated_at` (default `false`) — adds `updated_at`, the date of the most recent commit that touched the file: a content change, or the move that gave it its current path.
+- `include_created_at` (default `false`) — adds `created_at`, the date of the commit that created the file. Moves are followed backward, so a file moved (or moved several times, a folder move included) keeps the date it was first created under its original path. A file deleted and later created again at the same path dates from that later creation, since that is when the file being read began.
+
+```json
+{
+  "path": "docs/intro.md",
+  "content": "# Hello world\n...",
+  "position": 2,
+  "updated_at": "2026-06-18T09:30:00Z",
+  "created_at": "2026-06-16T10:00:00Z"
+}
+```
+
+Each key is present only when its parameter is `true`, so a response without them is unchanged. They are opt-in because neither date is held by any tree object: answering one means walking commit history from HEAD — up to the last change for `updated_at`, which is usually a short walk, and back to the file's creation for `created_at`, which for an old file in a long history is most of it. Most commits cost two tree lookups along the file's path and open no blob; only a commit that introduced the path pays for a rename-detecting diff, to tell a creation from a move. It is the same walk the commit list's `file_path` filter runs, so the two answers agree — `updated_at` is the `committed_at` of that list's first entry and `created_at` the one of the commit that created the file. A move is recognised by content similarity, as on the commit list. A move through this API never changes the content, so it is always recognised; only history that deleted a file and created a largely rewritten copy elsewhere in the same commit dates from that commit. Unlike `include_date_type=created` on the file listing, which compares the date the file appeared under its *current* path, `created_at` follows moves.
 
 **POST** `/batch/files/read` — batch read result
 ```json

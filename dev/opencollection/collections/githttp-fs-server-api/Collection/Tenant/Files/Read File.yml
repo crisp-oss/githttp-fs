@@ -24,6 +24,16 @@ http:
       description: Cap the window to this many lines (at least 1)
       type: query
       disabled: true
+    - name: include_updated_at
+      value: "true"
+      description: Add updated_at, the date of the file's last change or move (default false)
+      type: query
+      disabled: true
+    - name: include_created_at
+      value: "true"
+      description: Add created_at, the date the file was created, following moves back to the original file (default false)
+      type: query
+      disabled: true
   auth: inherit
 
 runtime:

@@ -1910,3 +1910,193 @@ async fn seeking_works_the_same_on_a_packed_object_as_on_a_loose_one() {
         Some(content)
     );
 }
+
+/// The read route's `updated_at` / `created_at` for `path`, as returned with
+/// both opt-in flags on.
+async fn file_dates(server: &TestServer, path: &str) -> (serde_json::Value, serde_json::Value) {
+    let body = server
+        .get(&format!(
+            "{}/files/{}?include_updated_at=true&include_created_at=true",
+            TENANT, path
+        ))
+        .await
+        .expect_status(StatusCode::OK)
+        .json();
+
+    (body["updated_at"].clone(), body["created_at"].clone())
+}
+
+/// Parses an RFC 3339 date the API returned, for comparing dates stamped `now`.
+fn date(value: &serde_json::Value) -> chrono::DateTime<chrono::Utc> {
+    chrono::DateTime::parse_from_rfc3339(value.as_str().expect("date is not a string"))
+        .expect("date is not RFC 3339")
+        .into()
+}
+
+#[tokio::test]
+async fn file_dates_are_absent_unless_asked_for() {
+    // API.md: "Each key is present only when its parameter is `true`, so a
+    // response without them is unchanged."
+    let server = TestServer::start().await;
+
+    seed_dated_tree(&server).await;
+
+    let plain = server.get(&format!("{}/files/a.md", TENANT)).await.json();
+
+    assert!(plain.get("updated_at").is_none());
+    assert!(plain.get("created_at").is_none());
+
+    let off = server
+        .get(&format!(
+            "{}/files/a.md?include_updated_at=false&include_created_at=false",
+            TENANT
+        ))
+        .await
+        .json();
+
+    assert!(off.get("updated_at").is_none());
+    assert!(off.get("created_at").is_none());
+
+    let updated = server
+        .get(&format!("{}/files/a.md?include_updated_at=true", TENANT))
+        .await
+        .json();
+
+    assert_eq!(updated["updated_at"], "2022-01-01T00:00:00Z");
+    assert!(updated.get("created_at").is_none());
+
+    let created = server
+        .get(&format!("{}/files/a.md?include_created_at=true", TENANT))
+        .await
+        .json();
+
+    assert_eq!(created["created_at"], "2020-01-01T00:00:00Z");
+    assert!(created.get("updated_at").is_none());
+}
+
+#[tokio::test]
+async fn file_dates_are_the_last_change_and_the_creation() {
+    let server = TestServer::start().await;
+
+    seed_dated_tree(&server).await;
+
+    let (updated, created) = file_dates(&server, "a.md").await;
+
+    assert_eq!(updated, "2022-01-01T00:00:00Z");
+    assert_eq!(created, "2020-01-01T00:00:00Z");
+
+    // A file written once was created and last updated by the same commit.
+    let (updated, created) = file_dates(&server, "b.md").await;
+
+    assert_eq!(updated, "2021-01-01T00:00:00Z");
+    assert_eq!(created, "2021-01-01T00:00:00Z");
+}
+
+#[tokio::test]
+async fn created_at_follows_moves_back_to_the_original_file() {
+    // API.md: "Moves are followed backward, so a file moved (or moved several
+    // times, a folder move included) keeps the date it was first created
+    // under its original path." The move itself is the latest touch.
+    let server = TestServer::start().await;
+
+    seed_dated_tree(&server).await;
+
+    server
+        .post(
+            &format!("{}/files/a.md/move", TENANT),
+            json!({ "author": author(), "destination": "first/a.md" }),
+        )
+        .await
+        .expect_status(StatusCode::OK);
+
+    server
+        .post(
+            &format!("{}/files/first/move", TENANT),
+            json!({
+                "author": author(),
+                "destination": "second",
+                "allow_prefix_path_recurse": true
+            }),
+        )
+        .await
+        .expect_status(StatusCode::OK);
+
+    let (updated, created) = file_dates(&server, "second/a.md").await;
+
+    assert_eq!(created, "2020-01-01T00:00:00Z");
+    assert!(date(&updated) > date(&json!("2022-01-01T00:00:00Z")));
+}
+
+#[tokio::test]
+async fn a_file_created_again_dates_from_its_new_creation() {
+    // API.md: "A file deleted and later created again at the same path dates
+    // from that later creation."
+    let server = TestServer::start().await;
+
+    seed_dated_tree(&server).await;
+
+    server
+        .delete(
+            &format!("{}/files/b.md", TENANT),
+            json!({ "author": author() }),
+        )
+        .await
+        .expect_status(StatusCode::OK);
+
+    server.write_file(TENANT, "b.md", "again").await;
+
+    let (updated, created) = file_dates(&server, "b.md").await;
+
+    assert!(date(&created) > date(&json!("2021-01-01T00:00:00Z")));
+    assert_eq!(created, updated);
+}
+
+#[tokio::test]
+async fn file_dates_agree_with_the_file_commit_list() {
+    // API.md: "`updated_at` is the `committed_at` of that list's first entry
+    // and `created_at` the one of the commit that created the file."
+    let server = TestServer::start().await;
+
+    seed_dated_tree(&server).await;
+
+    server
+        .post(
+            &format!("{}/files/a.md/move", TENANT),
+            json!({ "author": author(), "destination": "moved.md" }),
+        )
+        .await
+        .expect_status(StatusCode::OK);
+
+    let commits = server
+        .get(&format!("{}/commits?file_path=moved.md", TENANT))
+        .await
+        .json()["commits"]
+        .as_array()
+        .expect("commits is not an array")
+        .clone();
+
+    let (updated, created) = file_dates(&server, "moved.md").await;
+
+    assert_eq!(updated, commits.first().unwrap()["committed_at"]);
+    assert_eq!(created, commits.last().unwrap()["committed_at"]);
+}
+
+#[tokio::test]
+async fn asking_for_file_dates_does_not_change_a_missing_file_answer() {
+    let server = TestServer::start().await;
+
+    seed_dated_tree(&server).await;
+
+    server
+        .get(&format!(
+            "{}/files/missing.md?include_updated_at=true&include_created_at=true",
+            TENANT
+        ))
+        .await
+        .expect_status(StatusCode::NOT_FOUND);
+
+    server
+        .get(&format!("{}/files/a.md?include_created_at=yes", TENANT))
+        .await
+        .expect_status(StatusCode::BAD_REQUEST);
+}
