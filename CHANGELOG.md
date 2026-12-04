@@ -1,6 +1,12 @@
 Changelog
 =========
 
+## v1.15.1
+
+### Bug Fixes
+
+* Fixed the macOS release binaries failing to build, since GitHub retired the `macos-14` runner image they were built on; they are now built on `macos-26`.
+
 ## v1.15.0
 
 ### New Features
