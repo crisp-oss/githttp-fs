@@ -39,6 +39,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::AppError;
+use crate::reserved;
 
 /// Reserved leaf name of the order index. Dot-prefixed by Unix convention for
 /// metadata; the prefix is a courtesy to humans browsing a repository rather
@@ -72,18 +73,14 @@ struct OrderDocumentRef<'a> {
 /// Repo-root-relative path of the index that orders `directory`
 /// (`""` being the repository root).
 pub fn order_file_path(directory: &str) -> String {
-    if directory.is_empty() {
-        ORDER_FILE_NAME.to_string()
-    } else {
-        format!("{}/{}", directory, ORDER_FILE_NAME)
-    }
+    reserved::index_file_path(directory, ORDER_FILE_NAME)
 }
 
 /// Whether `path` names an order index. Compared on the leaf name alone, so
 /// it holds at any depth — which is what makes the invisibility rule in
 /// `git.rs` a single check per tree entry.
 pub fn is_order_file(path: &str) -> bool {
-    split_parent(path).1 == ORDER_FILE_NAME
+    reserved::split_parent(path).1 == ORDER_FILE_NAME
 }
 
 /// The directory an order index orders, or `None` when `path` is not an
@@ -94,22 +91,12 @@ pub fn is_order_file(path: &str) -> bool {
 /// produced it, so a revert, a rollback and a recursive folder move all
 /// classify exactly like an explicit order write.
 pub fn directory_of_order_file(path: &str) -> Option<&str> {
-    let (parent, leaf) = split_parent(path);
+    let (parent, leaf) = reserved::split_parent(path);
 
     if leaf == ORDER_FILE_NAME {
         Some(parent)
     } else {
         None
-    }
-}
-
-/// Splits a repo-root-relative path into its parent directory and its leaf
-/// name. A path with no slash sits at the repository root, so its parent is
-/// the empty string.
-pub fn split_parent(path: &str) -> (&str, &str) {
-    match path.rsplit_once('/') {
-        Some((parent, leaf)) => (parent, leaf),
-        None => ("", path),
     }
 }
 
@@ -236,6 +223,13 @@ pub fn validate_order(order: &[String], allow_hidden_files: bool) -> Result<(), 
         if name == ORDER_FILE_NAME {
             return Err(AppError::InvalidOperation {
                 reason: format!("order entry must not reference the index itself: {}", entry),
+            });
+        }
+
+        // Nor can it order the dates index, which is not an entry either.
+        if name == crate::dates::DATES_FILE_NAME {
+            return Err(AppError::InvalidOperation {
+                reason: format!("order entry must not reference the dates index: {}", entry),
             });
         }
 

@@ -21,6 +21,8 @@ src/
   middleware.rs    — Bearer API key guard (axum middleware)
   seek.rs          — SeekOptions: line-based content windowing for file reads
   order.rs         — per-directory file order index: format, path rules, validation
+  dates.rs         — per-directory file dates index (`.dates.json`): format, rules; kept by `GitDates::stamp` on every commit
+  reserved.rs      — what the order and dates indexes share: reserved names, index paths, path splitting
   traverse.rs      — the order a hook replay delivers its paths in (a folder's files, then its sub-folders)
   replication.rs   — read-only replication: data-set identity, repository index, change notifier, replica follower, catch-up
   checkout.rs      — startup healing of working trees that do not match HEAD (`checkout_files_autoheal`)

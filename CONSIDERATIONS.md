@@ -66,7 +66,9 @@ A tenant is never built or deleted where it lives. A new repository is assembled
 
 ## Reserved files
 
-githttp-fs stores one file of its own inside a tenant repository, holding data Git itself cannot express: **`.order.json`**, the presentation order of the directory it sits in (Git tree entries are name-sorted and carry no metadata slot).
+githttp-fs stores two files of its own inside a tenant repository, one per directory, holding data Git itself cannot express (Git tree entries are name-sorted and carry no metadata slot): **`.order.json`**, the presentation order of the directory it sits in, and **`.dates.json`**, the dates of its files.
+
+### `.order.json`
 
 ```json
 {
@@ -80,3 +82,19 @@ githttp-fs stores one file of its own inside a tenant repository, holding data G
 * **Delivers `order.updated` / `order.deleted` webhooks, never `file.*` ones.** `order.updated` carries the directory's complete resulting order, so downstream it is a replace, not a diff. Both are ordinary `[hooks] events` subscriptions, so a receiver that does not list them gets none.
 * **Kept up to date automatically:** deleting or moving a file rewrites the affected index in the same commit. Renames keep their position, cross-directory moves append only to an index that already exists, and an emptied index is removed.
 * **Applied on read only if asked:** pass `apply_order_index=true` on the file listing route (default `false`); unlisted entries follow in the ordinary order, or pass `implicit_order_default_index` (e.g. `0` or `-1`) to lift them above the ordered ones instead. Reading a single file always reports its own `position` in its parent's index, `-1` when unlisted.
+
+### `.dates.json`
+
+```json
+{
+  "files": {
+    "intro.md": { "created_at": "2026-06-16T10:00:00Z", "updated_at": "2026-06-18T09:30:00Z" }
+  }
+}
+```
+
+* **Written by githttp-fs alone, in every commit it makes:** each write, delete, move, revert and rollback records the dates of the files it changed in the index of their directory, in that same commit, so a date is exactly that commit's `committed_at`. A moved file keeps its `created_at`; a deleted one loses its entry, and an emptied index is removed.
+* **Why it exists:** Git keeps no index from a path to the commits that touched it, so a file's dates would otherwise have to be found by walking history on every read — a cost that grows with the repository. Recording them when they happen makes reading them one small read, however long the history is.
+* **Not a resource at all:** no route reads or writes it, and it is invisible to every `/files` route the same way `.order.json` is. It never appears in a commit's detail or statistics, and never produces a webhook. Its dates are read through `include_updated_at` / `include_created_at` on the read file route, and `include` on the batch read route.
+* **Unknown dates stay unknown:** content written before upgrading has no entry until its next change, and its `created_at` stays `null` after it — githttp-fs never guesses a date it did not record. The same holds for a file committed by anything other than githttp-fs.
+* **Never edit it by hand:** a hand-edited index is trusted as written, and a malformed one is read as no index.

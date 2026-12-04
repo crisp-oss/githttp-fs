@@ -79,6 +79,7 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 
 use crate::{
+    dates,
     error::AppError,
     git,
     hooks::{HookJob, ReplayJob, ReplayKind},
@@ -384,6 +385,15 @@ fn sanitize_files(
             return Err(AppError::InvalidOperation {
                 reason: format!(
                     "files must not reference an order index: {}; file order is a separate resource under /order",
+                    raw_file
+                ),
+            });
+        }
+
+        if dates::is_dates_file(path) {
+            return Err(AppError::InvalidOperation {
+                reason: format!(
+                    "files must not reference the file dates index: {}",
                     raw_file
                 ),
             });

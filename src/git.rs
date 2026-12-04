@@ -57,8 +57,10 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use crate::dates;
 use crate::error::AppError;
 use crate::order;
+use crate::reserved;
 use crate::seek::SeekFilter;
 use crate::validate;
 
@@ -163,9 +165,9 @@ pub enum OrderPosition {
 /// needs to know where it belongs among its siblings, and the cost is one small
 /// blob read, paid only when the parent directory actually has an index.
 ///
-/// `updated_at` and `created_at` are resolved only when the caller opts in
-/// (see [`FileDateOptions`]), because each one walks commit history rather
-/// than reading a tree; `None` means "not asked for".
+/// `updated_at` and `created_at` are read from the directory's dates index
+/// only when the caller opts in (see [`FileDateOptions`]); `None` means "not
+/// asked for" or "not recorded" — the route tells the two apart.
 #[derive(Debug)]
 pub struct FileRead {
     pub content: String,
@@ -174,18 +176,16 @@ pub struct FileRead {
     pub created_at: Option<DateTime<Utc>>,
 }
 
-/// Which history dates a single-file read resolves. Both default to off: a
-/// date is not in any tree object, so answering it means walking commits
-/// from HEAD — back to the last touch for `updated`, and back to the
-/// commit that created the file (following moves) for `created`.
+/// Which recorded dates a read returns. Both default to off, so a read that
+/// does not ask opens no dates index.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FileDateOptions {
     pub updated: bool,
     pub created: bool,
 }
 
-/// A file's history dates as [`GitCommits::file_dates`] resolves them, each
-/// `None` when it was not asked for.
+/// A file's dates as its directory's index records them, each `None` when it
+/// was not asked for or is not recorded.
 #[derive(Debug, Default)]
 pub struct FileDates {
     pub updated_at: Option<DateTime<Utc>>,
@@ -199,9 +199,7 @@ enum FileTouch {
     Changed,
     /// Introduced under the tracked name: moved here from `renamed_from`,
     /// which the walk follows from then on, or created by this commit when
-    /// it is `None`. Only a walk that asked to follow renames can tell the
-    /// two apart; for any other, `renamed_from` is always `None` and means
-    /// "not resolved" rather than "created".
+    /// it is `None`.
     Introduced { renamed_from: Option<String> },
 }
 
@@ -384,6 +382,20 @@ struct DeltaRecord {
     new_path: Option<PathBuf>,
 }
 
+impl DeltaRecord {
+    /// Whether this delta landed on a dates index. Such a delta is the
+    /// server's own bookkeeping riding along in a commit, so every view of a
+    /// commit (its detail, its statistics) leaves it out, and a revert or a
+    /// rollback never replays it — the commit they make re-stamps the index
+    /// from its own changes instead (see `GitDates::stamp`).
+    fn touches_dates_index(&self) -> bool {
+        [&self.old_path, &self.new_path]
+            .into_iter()
+            .flatten()
+            .any(|path| dates::is_dates_file(&path.to_string_lossy()))
+    }
+}
+
 // ---------------------------------------------------------------------------
 // GitUtils — private low-level helpers shared across all operation groups
 // ---------------------------------------------------------------------------
@@ -391,6 +403,39 @@ struct DeltaRecord {
 struct GitUtils;
 
 impl GitUtils {
+    /// Line and file counts of a diff, leaving out the deltas that landed on
+    /// a dates index: those are the server's bookkeeping, and counting them
+    /// would add one "file changed" and a few JSON lines to every commit.
+    fn content_statistics(diff: &git2::Diff<'_>) -> Result<CommitStatistics, AppError> {
+        let mut statistics = CommitStatistics {
+            insertions: 0,
+            deletions: 0,
+            files_changed: 0,
+        };
+
+        for (index, delta) in diff.deltas().enumerate() {
+            let on_index = [delta.old_file().path(), delta.new_file().path()]
+                .into_iter()
+                .flatten()
+                .any(|path| dates::is_dates_file(&path.to_string_lossy()));
+
+            if on_index {
+                continue;
+            }
+
+            statistics.files_changed += 1;
+
+            if let Some(patch) = git2::Patch::from_diff(diff, index)? {
+                let (_context, insertions, deletions) = patch.line_stats()?;
+
+                statistics.insertions += insertions;
+                statistics.deletions += deletions;
+            }
+        }
+
+        Ok(statistics)
+    }
+
     /// Builds the git author/committer signature from the caller-supplied
     /// identity, timestamped "now". This is the single place where the
     /// non-empty checks on `author.name`/`author.email` are enforced — every
@@ -1699,8 +1744,10 @@ impl GitFiles {
 
                 // The order index is a separate resource, not content: it is
                 // dropped unconditionally, even when hidden entries are asked
-                // for, so it can only ever be reached through `/order`.
-                Some(git2::ObjectType::Blob) if name != order::ORDER_FILE_NAME => {
+                // for, so it can only ever be reached through `/order`. The
+                // dates index is the server's own bookkeeping, dropped the
+                // same way.
+                Some(git2::ObjectType::Blob) if !reserved::is_reserved_name(name) => {
                     root_files.push(name.to_string())
                 }
 
@@ -1993,8 +2040,8 @@ impl GitFiles {
 
             let name = entry.name().unwrap_or("");
 
-            // Order indexes are a separate resource, never listed as content.
-            if name == order::ORDER_FILE_NAME {
+            // Order and dates indexes are not content, never listed as such.
+            if reserved::is_reserved_name(name) {
                 return git2::TreeWalkResult::Ok;
             }
 
@@ -2120,10 +2167,10 @@ impl GitFiles {
                         dir_stubs.push(full_path);
                     }
                 }
-                // Order indexes are a separate resource, never listed as
-                // content — and so never searchable by name either.
+                // Order and dates indexes are not content, never listed as
+                // such — and so never searchable by name either.
                 Some(git2::ObjectType::Blob)
-                    if name != order::ORDER_FILE_NAME && (in_matched || self_matches) =>
+                    if !reserved::is_reserved_name(name) && (in_matched || self_matches) =>
                 {
                     flat.push(full_path);
                 }
@@ -2226,10 +2273,13 @@ impl GitFiles {
             }
 
             match entry.kind() {
-                // Order indexes are a separate resource, never listed as
-                // content — and so never selectable by path either.
+                // Order and dates indexes are not content, never listed as
+                // such — and so never selectable by path either.
                 Some(git2::ObjectType::Blob) => {
-                    if components.last() != Some(&order::ORDER_FILE_NAME) {
+                    if !components
+                        .last()
+                        .is_some_and(|name| reserved::is_reserved_name(name))
+                    {
                         flat.push(wanted_path.clone());
                     }
                 }
@@ -2507,9 +2557,9 @@ impl GitFiles {
             if entry.kind() == Some(git2::ObjectType::Blob) {
                 let name = entry.name().unwrap_or("");
 
-                // Order indexes are a separate resource, never listed as
-                // content — so they are never date-filtered either.
-                if name != order::ORDER_FILE_NAME {
+                // Order and dates indexes are not content, never listed as
+                // such — so they are never date-filtered (or replayed) either.
+                if !reserved::is_reserved_name(name) {
                     flat.push(format!("{}{}", root, name));
                 }
             }
@@ -2816,13 +2866,11 @@ impl GitFiles {
                         }
                     }
                 }
-                // Order indexes are a separate resource, not content: they are
-                // excluded from the count exactly as from the listing, whatever
+                // Order and dates indexes are not content: they are excluded
+                // from the count exactly as from the listing, whatever
                 // `include_hidden_files` says.
                 Some(git2::ObjectType::Blob)
-                    if entry
-                        .name()
-                        .is_ok_and(|name| name == order::ORDER_FILE_NAME) => {}
+                    if entry.name().is_ok_and(reserved::is_reserved_name) => {}
 
                 Some(git2::ObjectType::Blob) => {
                     let counted = match restrict_file_extensions {
@@ -2866,9 +2914,9 @@ impl GitFiles {
     /// the content (see [`FileRead`]), so a caller reading one file learns where
     /// it sits among its siblings without a second request.
     ///
-    /// `dates` opts into the file's `updated_at` / `created_at`, resolved by
-    /// [`GitCommits::file_dates`] after the content is read, so a missing
-    /// file still answers its 404 without walking any history.
+    /// `dates` opts into the file's `updated_at` / `created_at`, read from its
+    /// directory's dates index (one small blob, whatever the history holds)
+    /// after the content, so a missing file still answers its 404 first.
     pub fn read_file(
         repo_path: &Path,
         tenant_id: &str,
@@ -2878,7 +2926,7 @@ impl GitFiles {
     ) -> Result<FileRead, AppError> {
         tracing::debug!(tenant_id = %tenant_id, path = %file_path, "reading file");
 
-        if order::is_order_file(file_path) {
+        if reserved::is_reserved_file(file_path) {
             return Err(AppError::FileNotFound {
                 path: file_path.to_string(),
             });
@@ -2898,17 +2946,13 @@ impl GitFiles {
         })?;
 
         let content = GitUtils::windowed_blob_content(&repo, blob_oid, file_path, seek)?;
-        let (directory, name) = order::split_parent(file_path);
+        let (directory, name) = reserved::split_parent(file_path);
         let position = GitOrder::entry_position(&repo, &head_tree, directory, name);
 
         let FileDates {
             updated_at,
             created_at,
-        } = if dates.updated || dates.created {
-            GitCommits::file_dates(&repo, file_path, dates)?
-        } else {
-            FileDates::default()
-        };
+        } = GitDates::file_dates(&repo, &head_tree, file_path, dates, &mut HashMap::new());
 
         Ok(FileRead {
             content,
@@ -2927,8 +2971,8 @@ impl GitFiles {
     /// found".
     ///
     /// `dates` opts every found file into its `updated_at` / `created_at`,
-    /// resolved for the whole batch in one history walk
-    /// ([`GitCommits::files_dates`]) once every content has been read.
+    /// read from the dates index of its directory — each index read once per
+    /// batch, however many of its files are asked for.
     pub fn batch_read_files(
         repo_path: &Path,
         tenant_id: &str,
@@ -2950,7 +2994,7 @@ impl GitFiles {
                 // An order index is invisible here for the same reason it is
                 // on the single read route, and `None` already means "not
                 // found" — no special slot is needed for it.
-                if order::is_order_file(file_path) {
+                if reserved::is_reserved_file(file_path) {
                     return Ok(None);
                 }
 
@@ -2964,21 +3008,19 @@ impl GitFiles {
             })
             .collect::<Result<Vec<Option<String>>, AppError>>()?;
 
-        // Only the files that were found are dated: a missing path has no
-        // history worth walking for, and leaving it out keeps the walk from
-        // chasing a name it would never settle.
-        let found_paths: Vec<&str> = file_reads
+        let mut indexes = HashMap::new();
+
+        Ok(file_reads
             .iter()
-            .zip(&contents)
-            .filter(|(_, content)| content.is_some())
-            .map(|((file_path, _), _)| file_path.as_str())
-            .collect();
+            .zip(contents)
+            .map(|((file_path, _), content)| {
+                content.map(|content| {
+                    let found =
+                        GitDates::file_dates(&repo, &head_tree, file_path, dates, &mut indexes);
 
-        let mut found_dates = GitCommits::files_dates(&repo, &found_paths, dates)?.into_iter();
-
-        Ok(contents
-            .into_iter()
-            .map(|content| content.map(|content| (content, found_dates.next().unwrap_or_default())))
+                    (content, found)
+                })
+            })
             .collect())
     }
 
@@ -3064,7 +3106,7 @@ impl GitFiles {
         let contents = paths
             .iter()
             .map(|file_path| {
-                if order::is_order_file(file_path) {
+                if reserved::is_reserved_file(file_path) {
                     return None;
                 }
 
@@ -3106,7 +3148,7 @@ impl GitFiles {
     pub fn path_kind(repo_path: &Path, tenant_id: &str, path: &str) -> Result<PathKind, AppError> {
         tracing::debug!(tenant_id = %tenant_id, path = %path, "classifying path");
 
-        if order::is_order_file(path) {
+        if reserved::is_reserved_file(path) {
             return Ok(PathKind::Missing);
         }
 
@@ -3171,6 +3213,14 @@ impl GitFiles {
             });
         }
 
+        // The dates index is kept by the server alone, as a side effect of
+        // every commit (see `GitDates::stamp`); nothing may write it.
+        if dates::is_dates_file(file_path) {
+            return Err(AppError::InvalidOperation {
+                reason: format!("path is reserved for the file dates index: {}", file_path),
+            });
+        }
+
         let repo = GitUtils::open_or_init_repo(repo_path, author_name, author_email)?;
 
         let parent_commit = repo.head()?.peel_to_commit()?;
@@ -3225,6 +3275,13 @@ impl GitFiles {
 
         let tree = repo.find_tree(tree_id)?;
         let signature = GitUtils::git_signature(author_name, author_email)?;
+        let tree = GitDates::stamp(
+            &repo,
+            &head_tree,
+            &tree,
+            &signature,
+            &WorkingTree::new(repo_path, checkout_files),
+        )?;
 
         let auto_message = if is_new_file {
             format!("create: {}", file_path)
@@ -3286,7 +3343,7 @@ impl GitFiles {
 
         // The order index is not addressable through the file routes, so it is
         // "not a file" here exactly as a folder is.
-        if order::is_order_file(file_path) {
+        if reserved::is_reserved_file(file_path) {
             return Err(AppError::FileNotFound {
                 path: file_path.to_string(),
             });
@@ -3325,7 +3382,7 @@ impl GitFiles {
 
         // Same commit, so the order index can never be left naming a file this
         // commit removed.
-        let (parent_directory, leaf_name) = order::split_parent(file_path);
+        let (parent_directory, leaf_name) = reserved::split_parent(file_path);
 
         file_changes.extend(GitOrder::stage_entry_removed(
             &repo,
@@ -3341,6 +3398,13 @@ impl GitFiles {
 
         let tree = repo.find_tree(tree_id)?;
         let signature = GitUtils::git_signature(author_name, author_email)?;
+        let tree = GitDates::stamp(
+            &repo,
+            &head_tree,
+            &tree,
+            &signature,
+            &WorkingTree::new(repo_path, checkout_files),
+        )?;
 
         let auto_message = format!("delete: {}", file_path);
         let message = commit_message.unwrap_or(&auto_message);
@@ -3439,7 +3503,7 @@ impl GitFiles {
 
         // The parent's index, if it pins this folder, loses that entry in the
         // same commit.
-        let (parent_directory, dir_name) = order::split_parent(dir_path);
+        let (parent_directory, dir_name) = reserved::split_parent(dir_path);
 
         file_changes.extend(GitOrder::stage_entry_removed(
             &repo,
@@ -3455,6 +3519,13 @@ impl GitFiles {
 
         let tree = repo.find_tree(tree_id)?;
         let signature = GitUtils::git_signature(author_name, author_email)?;
+        let tree = GitDates::stamp(
+            &repo,
+            &head_tree,
+            &tree,
+            &signature,
+            &WorkingTree::new(repo_path, checkout_files),
+        )?;
 
         // The trailing slash marks this as a folder-wide deletion, so a
         // reader of the history can tell it apart from a single-file one.
@@ -3520,7 +3591,7 @@ impl GitFiles {
         // The order index is not addressable through the file routes: as a
         // source it is "not a file", and as a destination it is a path the
         // caller may not write (the order route owns its format).
-        if order::is_order_file(from_path) {
+        if reserved::is_reserved_file(from_path) {
             return Err(AppError::FileNotFound {
                 path: from_path.to_string(),
             });
@@ -3532,6 +3603,12 @@ impl GitFiles {
                     "destination is reserved for the file order index, write it through /order instead: {}",
                     to_path
                 ),
+            });
+        }
+
+        if dates::is_dates_file(to_path) {
+            return Err(AppError::InvalidOperation {
+                reason: format!("path is reserved for the file dates index: {}", to_path),
             });
         }
 
@@ -3599,8 +3676,8 @@ impl GitFiles {
             content,
         }];
 
-        let (from_directory, from_name) = order::split_parent(from_path);
-        let (to_directory, to_name) = order::split_parent(to_path);
+        let (from_directory, from_name) = reserved::split_parent(from_path);
+        let (to_directory, to_name) = reserved::split_parent(to_path);
 
         if from_directory == to_directory {
             // A pure rename: the file keeps whatever position it held.
@@ -3640,6 +3717,13 @@ impl GitFiles {
 
         let tree = repo.find_tree(tree_id)?;
         let signature = GitUtils::git_signature(author_name, author_email)?;
+        let tree = GitDates::stamp(
+            &repo,
+            &head_tree,
+            &tree,
+            &signature,
+            &WorkingTree::new(repo_path, checkout_files),
+        )?;
 
         let auto_message = format!("move: {} → {}", from_path, to_path);
         let message = commit_message.unwrap_or(&auto_message);
@@ -3835,8 +3919,8 @@ impl GitFiles {
         // The parent indexes are settled last, once every file is staged: the
         // folder loses its entry where it came from and gains one where it
         // landed, or keeps its position outright when both are the same parent.
-        let (from_parent, from_name) = order::split_parent(from_path);
-        let (to_parent, to_name) = order::split_parent(to_path);
+        let (from_parent, from_name) = reserved::split_parent(from_path);
+        let (to_parent, to_name) = reserved::split_parent(to_path);
 
         if from_parent == to_parent {
             file_changes.extend(GitOrder::stage_entry_renamed(
@@ -3874,6 +3958,13 @@ impl GitFiles {
         let tree_id = tree_update.create_updated(&repo, &head_tree)?;
         let tree = repo.find_tree(tree_id)?;
         let signature = GitUtils::git_signature(author_name, author_email)?;
+        let tree = GitDates::stamp(
+            &repo,
+            &head_tree,
+            &tree,
+            &signature,
+            &WorkingTree::new(repo_path, checkout_files),
+        )?;
 
         // Trailing slashes mark this as a folder-wide move, so a reader of the
         // history can tell it apart from a single-file one.
@@ -4174,6 +4265,13 @@ impl GitOrder {
         let tree_id = tree_update.create_updated(&repo, &head_tree)?;
         let tree = repo.find_tree(tree_id)?;
         let signature = GitUtils::git_signature(author_name, author_email)?;
+        let tree = GitDates::stamp(
+            &repo,
+            &head_tree,
+            &tree,
+            &signature,
+            &WorkingTree::new(repo_path, checkout_files),
+        )?;
 
         let auto_message = format!("reorder: {}", display_directory);
         let message = commit_message.unwrap_or(&auto_message);
@@ -4268,7 +4366,7 @@ impl GitOrder {
 
         // The index is not a file, so it cannot be given a position of its own
         // — to the `/files` routes it simply does not exist.
-        if order::is_order_file(entry_path) {
+        if reserved::is_reserved_file(entry_path) {
             return Err(AppError::FileNotFound {
                 path: entry_path.to_string(),
             });
@@ -4281,7 +4379,7 @@ impl GitOrder {
         let parent_commit = repo.head()?.peel_to_commit()?;
         let head_tree = parent_commit.tree()?;
 
-        let (directory, name) = order::split_parent(entry_path);
+        let (directory, name) = reserved::split_parent(entry_path);
         let display_directory = order::display_directory(directory);
 
         // Classified against HEAD's tree, under the tenant write lock, so the
@@ -4389,6 +4487,13 @@ impl GitOrder {
         let tree_id = tree_update.create_updated(&repo, &head_tree)?;
         let tree = repo.find_tree(tree_id)?;
         let signature = GitUtils::git_signature(author_name, author_email)?;
+        let tree = GitDates::stamp(
+            &repo,
+            &head_tree,
+            &tree,
+            &signature,
+            &WorkingTree::new(repo_path, checkout_files),
+        )?;
 
         let auto_message = format!("reorder: {}", entry_path);
         let message = commit_message.unwrap_or(&auto_message);
@@ -4455,6 +4560,13 @@ impl GitOrder {
         let tree_id = tree_update.create_updated(&repo, &head_tree)?;
         let tree = repo.find_tree(tree_id)?;
         let signature = GitUtils::git_signature(author_name, author_email)?;
+        let tree = GitDates::stamp(
+            &repo,
+            &head_tree,
+            &tree,
+            &signature,
+            &WorkingTree::new(repo_path, checkout_files),
+        )?;
 
         let auto_message = format!("reorder: {}", display_directory);
         let message = commit_message.unwrap_or(&auto_message);
@@ -4601,7 +4713,7 @@ impl GitOrder {
                 continue;
             };
 
-            if entry_name == order::ORDER_FILE_NAME {
+            if reserved::is_reserved_name(entry_name) {
                 continue;
             }
 
@@ -4823,6 +4935,269 @@ impl GitOrder {
 }
 
 // ---------------------------------------------------------------------------
+// GitDates — the per-directory file-dates index
+// ---------------------------------------------------------------------------
+
+/// Upkeep and reads of the per-directory file-dates index (see `dates.rs` for
+/// its format and rules).
+///
+/// The index is kept by **one funnel**, [`Self::stamp`], which every commit
+/// this server makes passes its finished tree through right before
+/// committing. It works from the tree diff alone, not from what the route
+/// meant to do, which is what lets a single function serve every producer —
+/// a write, a delete, a file or folder move, a revert and a rollback — and
+/// keeps a new write route from forgetting the upkeep: it only has to commit
+/// the stamped tree, as every other one does.
+pub struct GitDates;
+
+impl GitDates {
+    /// Returns `tree` with the dates index of every directory it changed
+    /// relative to `parent_tree` brought up to date, stamped with the commit's
+    /// own time (`signature`'s), so a recorded date is exactly the
+    /// `committed_at` of the commit that made the change.
+    ///
+    /// Per file the diff reports:
+    ///
+    /// - **added** — `created_at` and `updated_at` are now, unless an
+    ///   identical blob left another path in the same commit: that is a move
+    ///   (every move this API makes keeps the content byte-for-byte, so an
+    ///   exact blob match recognises it without a similarity scan), and the
+    ///   file keeps the `created_at` recorded under its old path. A move still
+    ///   counts as a change, so `updated_at` is now either way.
+    /// - **modified** — `updated_at` is now; `created_at` is kept (and stays
+    ///   unknown for a file that had no entry).
+    /// - **deleted** — the entry goes.
+    ///
+    /// Each affected index is rebuilt from the *parent's* index at that path,
+    /// never from whatever the new tree holds there. That is what makes a
+    /// folder move (whose subtree carries its indexes along) and a revert or
+    /// rollback (which could otherwise restore an index out of history) come
+    /// out right without a special case: the index of a directory is always
+    /// its previous index plus this commit's changes. An index left empty is
+    /// removed, so it never keeps an otherwise empty folder alive.
+    ///
+    /// Cost: a tree-to-tree diff, which skips every subtree whose oid did not
+    /// change (O(path depth) for a single-file write), plus one small blob
+    /// read and write per directory changed. No history is ever walked.
+    fn stamp<'r>(
+        repo: &'r Repository,
+        parent_tree: &git2::Tree<'_>,
+        tree: &git2::Tree<'r>,
+        signature: &Signature<'_>,
+        working_tree: &WorkingTree<'_>,
+    ) -> Result<git2::Tree<'r>, AppError> {
+        let now = GitUtils::timestamp_from_git_time(signature.when());
+
+        let diff = repo.diff_tree_to_tree(Some(parent_tree), Some(tree), None)?;
+
+        let mut directories: BTreeMap<String, dates::DatesIndex> = BTreeMap::new();
+        let mut added: Vec<(String, Oid)> = Vec::new();
+        let mut modified: Vec<String> = Vec::new();
+        let mut deleted: Vec<String> = Vec::new();
+
+        for delta in diff.deltas() {
+            let Some(path) = delta
+                .new_file()
+                .path()
+                .or_else(|| delta.old_file().path())
+                .map(|path| path.to_string_lossy().into_owned())
+            else {
+                continue;
+            };
+
+            let (directory, name) = reserved::split_parent(&path);
+
+            // An index the tree changed on its own (a moved subtree carrying
+            // one along, a revert restoring an old one) only marks its
+            // directory for rebuilding; the order index is not a file.
+            if name == dates::DATES_FILE_NAME {
+                directories.entry(directory.to_string()).or_default();
+
+                continue;
+            }
+
+            if name == order::ORDER_FILE_NAME {
+                continue;
+            }
+
+            directories.entry(directory.to_string()).or_default();
+
+            match delta.status() {
+                Delta::Added => added.push((path, delta.new_file().id())),
+                Delta::Deleted => deleted.push(path),
+                _ => modified.push(path),
+            }
+        }
+
+        if directories.is_empty() {
+            return Ok(tree.clone());
+        }
+
+        // Every affected index starts as its parent-side version.
+        let mut parent_indexes: HashMap<String, dates::DatesIndex> = HashMap::new();
+
+        for (directory, index) in directories.iter_mut() {
+            *index = Self::cached_index(repo, parent_tree, directory, &mut parent_indexes).clone();
+        }
+
+        // Blobs that left a path in this commit, for recognising moves.
+        let mut departed: HashMap<Oid, Vec<String>> = HashMap::new();
+
+        for path in &deleted {
+            if let Some(oid) = GitUtils::blob_oid_in_tree(parent_tree, path) {
+                departed.entry(oid).or_default().push(path.clone());
+            }
+
+            let (directory, name) = reserved::split_parent(path);
+
+            if let Some(index) = directories.get_mut(directory) {
+                index.remove(name);
+            }
+        }
+
+        for path in &modified {
+            let (directory, name) = reserved::split_parent(path);
+
+            if let Some(index) = directories.get_mut(directory) {
+                index.entry(name.to_string()).or_default().updated_at = Some(now);
+            }
+        }
+
+        for (path, oid) in &added {
+            let (directory, name) = reserved::split_parent(path);
+
+            // Prefer the departed path with the same leaf name — what a
+            // folder move produces — when several identical blobs left.
+            let source = departed.get_mut(oid).and_then(|sources| {
+                let position = sources
+                    .iter()
+                    .position(|source| reserved::split_parent(source).1 == name)
+                    .unwrap_or(0);
+
+                (!sources.is_empty()).then(|| sources.remove(position))
+            });
+
+            let created_at = match source {
+                Some(source) => {
+                    let (source_directory, source_name) = reserved::split_parent(&source);
+
+                    Self::cached_index(repo, parent_tree, source_directory, &mut parent_indexes)
+                        .get(source_name)
+                        .and_then(|entry| entry.created_at)
+                }
+                None => Some(now),
+            };
+
+            if let Some(index) = directories.get_mut(directory) {
+                index.insert(
+                    name.to_string(),
+                    dates::DatesEntry {
+                        created_at,
+                        updated_at: Some(now),
+                    },
+                );
+            }
+        }
+
+        let mut tree_update = TreeUpdateBuilder::new();
+        let mut staged = false;
+
+        for (directory, index) in &directories {
+            let index_path = dates::dates_file_path(directory);
+            let existing_oid = GitUtils::blob_oid_in_tree(tree, &index_path);
+
+            if index.is_empty() {
+                if existing_oid.is_some() {
+                    working_tree.remove_file(&index_path)?;
+                    tree_update.remove(&index_path);
+
+                    staged = true;
+                }
+
+                continue;
+            }
+
+            let content = dates::serialize(index);
+            let blob_oid = repo.blob(content.as_bytes())?;
+
+            if existing_oid != Some(blob_oid) {
+                working_tree.write(&index_path, content.as_bytes())?;
+                tree_update.upsert(&index_path, blob_oid, FileMode::Blob);
+
+                staged = true;
+            }
+        }
+
+        tracing::trace!(
+            directories = directories.len(),
+            staged = staged,
+            "dates index stamped"
+        );
+
+        if !staged {
+            return Ok(tree.clone());
+        }
+
+        let tree_id = tree_update.create_updated(repo, tree)?;
+
+        Ok(repo.find_tree(tree_id)?)
+    }
+
+    /// The parent-side index of `directory`, read once per stamp.
+    fn cached_index<'c>(
+        repo: &Repository,
+        parent_tree: &git2::Tree<'_>,
+        directory: &str,
+        cache: &'c mut HashMap<String, dates::DatesIndex>,
+    ) -> &'c dates::DatesIndex {
+        cache
+            .entry(directory.to_string())
+            .or_insert_with(|| Self::read_index(repo, parent_tree, directory))
+    }
+
+    /// The dates index of `directory` as `tree` holds it — empty when there
+    /// is none, or when it cannot be parsed (absence means unknown).
+    pub fn read_index(
+        repo: &Repository,
+        tree: &git2::Tree<'_>,
+        directory: &str,
+    ) -> dates::DatesIndex {
+        GitUtils::blob_oid_in_tree(tree, &dates::dates_file_path(directory))
+            .and_then(|oid| repo.find_blob(oid).ok())
+            .and_then(|blob| dates::parse(blob.content()))
+            .unwrap_or_default()
+    }
+
+    /// The recorded dates of `file_path`, each only when `dates` asks for it:
+    /// one blob read of its directory's index, whatever the history holds.
+    fn file_dates(
+        repo: &Repository,
+        tree: &git2::Tree<'_>,
+        file_path: &str,
+        dates: FileDateOptions,
+        cache: &mut HashMap<String, dates::DatesIndex>,
+    ) -> FileDates {
+        if !(dates.updated || dates.created) {
+            return FileDates::default();
+        }
+
+        let (directory, name) = reserved::split_parent(file_path);
+
+        let entry = cache
+            .entry(directory.to_string())
+            .or_insert_with(|| Self::read_index(repo, tree, directory))
+            .get(name)
+            .copied()
+            .unwrap_or_default();
+
+        FileDates {
+            updated_at: entry.updated_at.filter(|_| dates.updated),
+            created_at: entry.created_at.filter(|_| dates.created),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // GitCommits — commit history and revert
 // ---------------------------------------------------------------------------
 
@@ -4914,8 +5289,7 @@ impl GitCommits {
     /// How the walk stays cheap is [`Self::file_touch`]'s concern: it
     /// classifies each commit, and in the rename case `current_path` is
     /// rewritten so the walk keeps following the file under its previous
-    /// name. [`Self::file_dates`] shares that classification, so a file's
-    /// dates on the read route agree with this list.
+    /// name.
     fn list_commits_by_file(
         repo_path: &Path,
         tenant_id: &str,
@@ -4963,7 +5337,7 @@ impl GitCommits {
                 Err(_) => continue,
             };
 
-            let Some(touch) = Self::file_touch(&repo, &commit, &current_path, true) else {
+            let Some(touch) = Self::file_touch(&repo, &commit, &current_path) else {
                 continue;
             };
 
@@ -5034,16 +5408,12 @@ impl GitCommits {
     /// "untouched" case without loading any content. Only a commit that
     /// *introduced* the path (present in the commit, absent in its parent)
     /// pays for a rename-detecting diff, to tell "created here" from "moved
-    /// here from an older path" — and only when `follow_renames` asks for
-    /// that answer: a walk that stops at the file's last touch whatever it
-    /// was (`updated_at` alone) has no use for it, and the diff compares the
-    /// whole commit, loading blobs to score similarity. The root commit has
-    /// no parent: a file present in it was created by it.
+    /// here from an older path". The root commit has no parent: a file
+    /// present in it was created by it.
     fn file_touch(
         repo: &Repository,
         commit: &git2::Commit<'_>,
         current_path: &str,
-        follow_renames: bool,
     ) -> Option<FileTouch> {
         let commit_tree = commit.tree().ok()?;
 
@@ -5082,142 +5452,9 @@ impl GitCommits {
             // Introduced by this commit — either created, or renamed from an
             // older path that must be followed backward.
             (Some(_), None) => Some(FileTouch::Introduced {
-                renamed_from: if follow_renames {
-                    Self::rename_source(repo, &parent_tree, &commit_tree, current_path)
-                } else {
-                    None
-                },
+                renamed_from: Self::rename_source(repo, &parent_tree, &commit_tree, current_path),
             }),
         }
-    }
-
-    /// Resolves a file's `updated_at` (the most recent commit that touched
-    /// it, a move to its current path included) and `created_at` (the commit
-    /// that created it, followed backward through every move), each only
-    /// when `dates` asks for it. The one-file form of
-    /// [`Self::files_dates`], which documents the walk.
-    pub fn file_dates(
-        repo: &Repository,
-        file_path: &str,
-        dates: FileDateOptions,
-    ) -> Result<FileDates, AppError> {
-        Ok(Self::files_dates(repo, &[file_path], dates)?
-            .pop()
-            .unwrap_or_default())
-    }
-
-    /// Resolves the dates of several files in one walk, index-aligned with
-    /// `file_paths`. Each path must name a file in HEAD's tree.
-    ///
-    /// One newest-first walk from HEAD answers every file, using the same
-    /// per-commit classification as the commit list's `file_path` filter
-    /// ([`Self::file_touch`]), so these dates always agree with the first
-    /// and last entries of that list. Each file is followed under its own
-    /// name, rewritten when the walk crosses the move that gave it that
-    /// name, and is settled as early as it can be: at its first touch when
-    /// only `updated_at` is wanted, and at its creating commit otherwise —
-    /// the *latest* creation when the path was deleted and created again,
-    /// since that is when this file began. The walk ends once every file
-    /// is settled, so a batch costs what its oldest answer costs rather
-    /// than one walk per file.
-    ///
-    /// A file the walk never settles (only possible for a history whose
-    /// commits cannot be read) keeps `None` for what it is missing.
-    pub fn files_dates(
-        repo: &Repository,
-        file_paths: &[&str],
-        dates: FileDateOptions,
-    ) -> Result<Vec<FileDates>, AppError> {
-        tracing::debug!(
-            count = file_paths.len(),
-            updated = dates.updated,
-            created = dates.created,
-            "resolving file dates"
-        );
-
-        // Per file: the name it is known by at this point of the walk, its
-        // dates so far, and whether it is settled.
-        let mut tracked: Vec<(String, FileDates, bool)> = file_paths
-            .iter()
-            .map(|path| (path.to_string(), FileDates::default(), false))
-            .collect();
-        let mut pending = tracked.len();
-
-        if pending == 0 || !(dates.updated || dates.created) {
-            return Ok(tracked.into_iter().map(|(_, found, _)| found).collect());
-        }
-
-        let mut revwalk = repo.revwalk()?;
-
-        revwalk.push_head()?;
-        revwalk.set_sorting(Sort::TIME | Sort::TOPOLOGICAL)?;
-
-        let mut walked: usize = 0;
-
-        for oid_result in revwalk {
-            if pending == 0 {
-                break;
-            }
-
-            let Ok(oid) = oid_result else {
-                continue;
-            };
-            let Ok(commit) = repo.find_commit(oid) else {
-                continue;
-            };
-
-            walked += 1;
-
-            let committed_at = GitUtils::timestamp_from_git_time(commit.time());
-
-            for (current_path, found, settled) in tracked.iter_mut() {
-                if *settled {
-                    continue;
-                }
-
-                // Moves only need resolving to reach a creation: without
-                // `created_at`, the first touch settles the file whatever it
-                // was, so its rename-detecting diff would be wasted.
-                let Some(touch) = Self::file_touch(repo, &commit, current_path, dates.created)
-                else {
-                    continue;
-                };
-
-                if dates.updated && found.updated_at.is_none() {
-                    found.updated_at = Some(committed_at);
-                }
-
-                if let FileTouch::Introduced { renamed_from } = touch {
-                    match renamed_from {
-                        Some(old_name) => *current_path = old_name,
-                        None => {
-                            if dates.created {
-                                found.created_at = Some(committed_at);
-                            }
-
-                            *settled = true;
-                        }
-                    }
-                }
-
-                if !dates.created && found.updated_at.is_some() {
-                    *settled = true;
-                }
-
-                if *settled {
-                    pending -= 1;
-                }
-            }
-        }
-
-        tracing::debug!(
-            count = file_paths.len(),
-            walked = walked,
-            unsettled = pending,
-            "file dates resolved"
-        );
-
-        Ok(tracked.into_iter().map(|(_, found, _)| found).collect())
     }
 
     /// Runs a rename-detecting diff of a single commit and returns the prior
@@ -5311,13 +5548,7 @@ impl GitCommits {
 
         diff.find_similar(Some(&mut find_options))?;
 
-        let stats = diff.stats()?;
-
-        Ok(CommitStatistics {
-            insertions: stats.insertions(),
-            deletions: stats.deletions(),
-            files_changed: stats.files_changed(),
-        })
+        GitUtils::content_statistics(&diff)
     }
 
     /// Builds the full detail view of one commit: metadata, and for every
@@ -5381,12 +5612,7 @@ impl GitCommits {
 
         diff.find_similar(Some(&mut find_options))?;
 
-        let diff_stats = diff.stats()?;
-        let statistics = CommitStatistics {
-            insertions: diff_stats.insertions(),
-            deletions: diff_stats.deletions(),
-            files_changed: diff_stats.files_changed(),
-        };
+        let statistics = GitUtils::content_statistics(&diff)?;
 
         let records: Vec<DeltaRecord> = (0..diff.deltas().count())
             .filter_map(|index| diff.get_delta(index))
@@ -5407,6 +5633,7 @@ impl GitCommits {
                     new_path: delta.new_file().path().map(PathBuf::from),
                 }
             })
+            .filter(|record| !record.touches_dates_index())
             .collect();
 
         tracing::trace!(tenant_id = %tenant_id, sha = %sha, delta_count = records.len(), "building per-file diffs");
@@ -5596,6 +5823,7 @@ impl GitCommits {
                 old_path: delta.old_file().path().map(PathBuf::from),
                 new_path: delta.new_file().path().map(PathBuf::from),
             })
+            .filter(|record| !record.touches_dates_index())
             .collect();
 
         tracing::trace!(tenant_id = %tenant_id, sha = %sha, delta_count = raw_deltas.len(), "applying revert deltas");
@@ -5729,6 +5957,13 @@ impl GitCommits {
         let tree_id = tree_update.create_updated(&repo, &head_tree)?;
         let tree = repo.find_tree(tree_id)?;
         let signature = GitUtils::git_signature(author_name, author_email)?;
+        let tree = GitDates::stamp(
+            &repo,
+            &head_tree,
+            &tree,
+            &signature,
+            &WorkingTree::new(repo_path, checkout_files),
+        )?;
 
         let auto_message = format!("revert: {}", target_commit.message().unwrap_or("unknown"));
         let revert_message = commit_message.unwrap_or(&auto_message);
@@ -5911,6 +6146,7 @@ impl GitCommits {
                 old_path: delta.old_file().path().map(PathBuf::from),
                 new_path: delta.new_file().path().map(PathBuf::from),
             })
+            .filter(|record| !record.touches_dates_index())
             .collect();
 
         tracing::trace!(tenant_id = %tenant_id, sha = %sha, delta_count = raw_deltas.len(), "applying rollback deltas");
@@ -6056,6 +6292,13 @@ impl GitCommits {
         let tree_id = tree_update.create_updated(&repo, &head_tree)?;
         let tree = repo.find_tree(tree_id)?;
         let signature = GitUtils::git_signature(author_name, author_email)?;
+        let tree = GitDates::stamp(
+            &repo,
+            &head_tree,
+            &tree,
+            &signature,
+            &WorkingTree::new(repo_path, checkout_files),
+        )?;
 
         let auto_message = format!("rollback: {}", target_commit.message().unwrap_or("unknown"));
         let message = commit_message.unwrap_or(&auto_message);

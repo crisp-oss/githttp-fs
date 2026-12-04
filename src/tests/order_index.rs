@@ -46,10 +46,13 @@ fn the_directory_of_an_index_is_its_parent_with_the_root_spelled_empty() {
 
 #[test]
 fn split_parent_puts_a_root_level_path_in_the_empty_directory() {
-    assert_eq!(order::split_parent("intro.md"), ("", "intro.md"));
-    assert_eq!(order::split_parent("docs/intro.md"), ("docs", "intro.md"));
+    assert_eq!(crate::reserved::split_parent("intro.md"), ("", "intro.md"));
     assert_eq!(
-        order::split_parent("docs/guides/intro.md"),
+        crate::reserved::split_parent("docs/intro.md"),
+        ("docs", "intro.md")
+    );
+    assert_eq!(
+        crate::reserved::split_parent("docs/guides/intro.md"),
         ("docs/guides", "intro.md")
     );
 }

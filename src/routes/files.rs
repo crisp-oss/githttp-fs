@@ -29,7 +29,7 @@ use crate::{
     error::AppError,
     git,
     hooks::HookJob,
-    order,
+    order, reserved,
     routes::AuthorRequest,
     seek::{SeekBody, SeekFilter, SeekOptions},
     state::AppState,
@@ -167,8 +167,7 @@ impl BatchReadFileRequest {
 /// Query parameters for the single-file read route: the three `seek_*`
 /// line-window filters (the same fields as [`SeekOptions`], which they are
 /// handed to) and the two opt-in history dates. The dates default to off
-/// because neither is held by any tree object: each one walks commits from
-/// HEAD.
+/// so a read that does not ask opens no dates index.
 #[derive(Deserialize)]
 pub struct ReadFileQuery {
     pub seek_from_line_starts_with: Option<String>,
@@ -180,31 +179,31 @@ pub struct ReadFileQuery {
 
 /// The read route's response. A struct rather than `json!` so the keys keep
 /// this order on the wire (a `json!` object sorts them): the file's identity
-/// and content first, the opt-in history dates last. Each date is left out
-/// entirely when it was not asked for, so a response without the flags is
-/// unchanged.
+/// and content first, the opt-in dates last. Each date is left out entirely
+/// when it was not asked for (the outer `None`), so a response without the
+/// flags is unchanged, and is `null` when asked for but not recorded.
 #[derive(Serialize)]
 struct ReadFileResponse {
     path: String,
     content: String,
     position: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    updated_at: Option<DateTime<Utc>>,
+    updated_at: Option<Option<DateTime<Utc>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    created_at: Option<DateTime<Utc>>,
+    created_at: Option<Option<DateTime<Utc>>>,
 }
 
 /// One found slot of the batch read response: the same shape as the single
 /// read route minus `position` (see `batch_read_files`), with the opt-in
-/// dates last and left out when not asked for.
+/// dates last: left out when not asked for, `null` when not recorded.
 #[derive(Serialize)]
 struct BatchReadFileResponse {
     path: String,
     content: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    updated_at: Option<DateTime<Utc>>,
+    updated_at: Option<Option<DateTime<Utc>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    created_at: Option<DateTime<Utc>>,
+    created_at: Option<Option<DateTime<Utc>>>,
 }
 
 /// The batch read response. A struct rather than `json!` for the same reason
@@ -706,9 +705,9 @@ fn parse_restrict_file_extensions(raw: &str) -> Result<Vec<String>, AppError> {
 /// line stream instead of decoding it whole.
 ///
 /// Optional `include_updated_at` / `include_created_at` (default `false`)
-/// add the file's `updated_at` and `created_at` dates, read from commit
-/// history (a move is followed back to the file's creation). Each key is
-/// present in the response only when asked for.
+/// add the file's `updated_at` and `created_at`, read from its directory's
+/// dates index. Each key is present only when asked for, and `null` when
+/// the index records no such date for the file.
 pub async fn read_file(
     State(state): State<AppState>,
     Path((collection_id, tenant_id, file_path)): Path<(String, String, String)>,
@@ -757,8 +756,8 @@ pub async fn read_file(
         path: file_path,
         content: file.content,
         position: file.position,
-        updated_at: file.updated_at,
-        created_at: file.created_at,
+        updated_at: dates.updated.then_some(file.updated_at),
+        created_at: dates.created.then_some(file.created_at),
     }))
 }
 
@@ -771,8 +770,8 @@ pub async fn read_file(
 /// `seek` object applies the same line window to every file, and an
 /// entry-level `seek` replaces it for that file. An optional `include`
 /// object (`updated_at` / `created_at`, each default `false`) adds each
-/// found file's history dates at the end of its slot, all resolved by one
-/// shared walk.
+/// found file's recorded dates at the end of its slot (`null` when not
+/// recorded), each directory's dates index read once per batch.
 ///
 /// The whole request is rejected upfront (400) when a path is invalid,
 /// paths are duplicated, or more than `limits.batch_read_maximum_files`
@@ -879,8 +878,8 @@ pub async fn batch_read_files(
             read.map(|(content, found)| BatchReadFileResponse {
                 path,
                 content,
-                updated_at: found.updated_at,
-                created_at: found.created_at,
+                updated_at: dates.updated.then_some(found.updated_at),
+                created_at: dates.created.then_some(found.created_at),
             })
         })
         .collect();
@@ -1496,7 +1495,7 @@ async fn reorder_file(
     // which is the guardrail's own direction and needs no opt-in.
     if matches!(position, git::OrderPosition::At(_))
         && !implicit_allow_hidden_files
-        && order::is_hidden(order::split_parent(&entry_path).1)
+        && order::is_hidden(reserved::split_parent(&entry_path).1)
     {
         return Err(AppError::InvalidOperation {
             reason: format!(

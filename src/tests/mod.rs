@@ -25,6 +25,7 @@ pub mod harness;
 mod auth;
 mod commits;
 mod config;
+mod dates;
 mod files;
 mod fixture;
 mod hooks;

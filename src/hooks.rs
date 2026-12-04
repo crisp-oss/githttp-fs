@@ -52,6 +52,7 @@ use tokio::sync::mpsc;
 use tokio::time::{sleep, Duration};
 
 use crate::config::{Config, HookEvent, HooksConfig};
+use crate::dates;
 use crate::git::{FileChange, GitFiles, GitOrder};
 use crate::order;
 
@@ -219,6 +220,23 @@ impl HookJob {
         let mut order_changes: Vec<OrderChange> = Vec::new();
 
         for change in changes {
+            // The dates index is the server's own bookkeeping, never content
+            // and never announced. No producer reports it today (the index
+            // is stamped outside every change list), so this only guards a
+            // future one from leaking it as a `file.*` event.
+            let on_dates_index = match &change {
+                FileChange::Created { path, .. }
+                | FileChange::Updated { path, .. }
+                | FileChange::Deleted { path } => dates::is_dates_file(path),
+                FileChange::Moved {
+                    from_path, to_path, ..
+                } => dates::is_dates_file(from_path) || dates::is_dates_file(to_path),
+            };
+
+            if on_dates_index {
+                continue;
+            }
+
             // A move is classified by its destination: leaf names are
             // preserved by every move this API performs, so an index can only
             // ever move to another index path.
