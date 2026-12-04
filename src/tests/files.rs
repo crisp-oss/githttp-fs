@@ -2133,3 +2133,118 @@ async fn file_dates_come_last_in_the_read_response() {
 
     assert!(offsets.windows(2).all(|pair| pair[0] < pair[1]), "{}", text);
 }
+
+#[tokio::test]
+async fn a_batch_read_dates_every_found_file_like_the_single_read() {
+    // API.md: the batch flags carry "the exact meaning of the single read
+    // route's parameters of the same name", apply to every file found, and
+    // a `null` slot stays `null`.
+    let server = TestServer::start().await;
+
+    seed_dated_tree(&server).await;
+
+    server
+        .post(
+            &format!("{}/files/a.md/move", TENANT),
+            json!({ "author": author(), "destination": "moved/a.md" }),
+        )
+        .await
+        .expect_status(StatusCode::OK);
+
+    let body = server
+        .post(
+            &format!("{}/batch/files/read", TENANT),
+            json!({
+                "files": ["moved/a.md", "missing.md", "b.md"],
+                "include_updated_at": true,
+                "include_created_at": true
+            }),
+        )
+        .await
+        .expect_status(StatusCode::OK)
+        .json();
+
+    let files = body["files"].as_array().expect("files is not an array");
+
+    for (slot, path) in [(0, "moved/a.md"), (2, "b.md")] {
+        let (updated, created) = file_dates(&server, path).await;
+
+        assert_eq!(files[slot]["updated_at"], updated, "{}", path);
+        assert_eq!(files[slot]["created_at"], created, "{}", path);
+    }
+
+    assert_eq!(files[0]["created_at"], "2020-01-01T00:00:00Z");
+    assert_eq!(files[2]["updated_at"], "2021-01-01T00:00:00Z");
+    assert!(files[1].is_null());
+}
+
+#[tokio::test]
+async fn a_batch_read_carries_only_the_dates_asked_for() {
+    let server = TestServer::start().await;
+
+    seed_dated_tree(&server).await;
+
+    let read = |flags: serde_json::Value| {
+        let mut body = json!({ "files": ["a.md"] });
+
+        body.as_object_mut()
+            .unwrap()
+            .extend(flags.as_object().unwrap().clone());
+
+        body
+    };
+
+    let plain = server
+        .post(&format!("{}/batch/files/read", TENANT), read(json!({})))
+        .await
+        .json();
+
+    assert!(plain["files"][0].get("updated_at").is_none());
+    assert!(plain["files"][0].get("created_at").is_none());
+
+    let updated = server
+        .post(
+            &format!("{}/batch/files/read", TENANT),
+            read(json!({ "include_updated_at": true })),
+        )
+        .await
+        .json();
+
+    assert_eq!(updated["files"][0]["updated_at"], "2022-01-01T00:00:00Z");
+    assert!(updated["files"][0].get("created_at").is_none());
+
+    let created = server
+        .post(
+            &format!("{}/batch/files/read", TENANT),
+            read(json!({ "include_created_at": true })),
+        )
+        .await
+        .json();
+
+    assert_eq!(created["files"][0]["created_at"], "2020-01-01T00:00:00Z");
+    assert!(created["files"][0].get("updated_at").is_none());
+
+    // Raw body: the dates close each slot, as on the single read route.
+    let text = server
+        .post(
+            &format!("{}/batch/files/read", TENANT),
+            read(json!({ "include_updated_at": true, "include_created_at": true })),
+        )
+        .await
+        .text;
+
+    let offsets: Vec<usize> = [
+        "\"path\"",
+        "\"content\"",
+        "\"updated_at\"",
+        "\"created_at\"",
+    ]
+    .iter()
+    .map(|key| {
+        text.find(key)
+            .unwrap_or_else(|| panic!("{} missing: {}", key, text))
+    })
+    .collect();
+
+    assert!(offsets.windows(2).all(|pair| pair[0] < pair[1]), "{}", text);
+}

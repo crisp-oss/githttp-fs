@@ -120,11 +120,14 @@ pub struct CountFilesQuery {
 
 /// Body of the batch read endpoint: the entries to read, plus an optional
 /// seek window applied to every file that does not carry its own (see
-/// `seek.rs` for the field formats).
+/// `seek.rs` for the field formats), and the same two opt-in history dates
+/// as the single read route, applied to every file found.
 #[derive(Deserialize)]
 pub struct BatchReadFilesRequest {
     pub files: Vec<BatchReadFileRequest>,
     pub seek: Option<SeekBody>,
+    pub include_updated_at: Option<bool>,
+    pub include_created_at: Option<bool>,
 }
 
 /// One entry of the batch read `files` array: either a bare path string,
@@ -179,6 +182,27 @@ struct ReadFileResponse {
     updated_at: Option<DateTime<Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     created_at: Option<DateTime<Utc>>,
+}
+
+/// One found slot of the batch read response: the same shape as the single
+/// read route minus `position` (see `batch_read_files`), with the opt-in
+/// dates last and left out when not asked for.
+#[derive(Serialize)]
+struct BatchReadFileResponse {
+    path: String,
+    content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    updated_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    created_at: Option<DateTime<Utc>>,
+}
+
+/// The batch read response. A struct rather than `json!` for the same reason
+/// as [`ReadFileResponse`]: wrapping the slots in a `json!` object would
+/// turn each one back into a key-sorted map.
+#[derive(Serialize)]
+struct BatchReadFilesResponse {
+    files: Vec<Option<BatchReadFileResponse>>,
 }
 
 /// Query parameters for the existence endpoint.
@@ -735,7 +759,10 @@ pub async fn read_file(
 /// when that path does not exist (or is a folder). Each entry is a bare
 /// path string or a `{ path, seek? }` object; an optional request-level
 /// `seek` object applies the same line window to every file, and an
-/// entry-level `seek` replaces it for that file.
+/// entry-level `seek` replaces it for that file. Optional
+/// `include_updated_at` / `include_created_at` (default `false`) add each
+/// found file's history dates at the end of its slot, all resolved by one
+/// shared walk.
 ///
 /// The whole request is rejected upfront (400) when a path is invalid,
 /// paths are duplicated, or more than `limits.batch_read_maximum_files`
@@ -806,7 +833,12 @@ pub async fn batch_read_files(
         file_reads.push((file_path, seek));
     }
 
-    tracing::debug!(collection_id = %collection_id, tenant_id = %tenant_id, count = file_reads.len(), seek = ?global_seek, "handling batch read files request");
+    let dates = git::FileDateOptions {
+        updated: body.include_updated_at.unwrap_or(false),
+        created: body.include_created_at.unwrap_or(false),
+    };
+
+    tracing::debug!(collection_id = %collection_id, tenant_id = %tenant_id, count = file_reads.len(), seek = ?global_seek, dates = ?dates, "handling batch read files request");
 
     let repo_path = state
         .config
@@ -820,19 +852,29 @@ pub async fn batch_read_files(
     let tenant_id_for_task = tenant_id.clone();
 
     let contents = run_tenant_read(&repo_path.clone(), &tenant_id, move || {
-        git::GitFiles::batch_read_files(&repo_path, &tenant_id_for_task, &file_reads_for_task)
+        git::GitFiles::batch_read_files(
+            &repo_path,
+            &tenant_id_for_task,
+            &file_reads_for_task,
+            dates,
+        )
     })
     .await?;
 
-    let files: Vec<_> = file_reads
-        .iter()
+    let files: Vec<Option<BatchReadFileResponse>> = file_reads
+        .into_iter()
         .zip(contents)
-        .map(|((path, _seek), content)| {
-            content.map(|content| json!({ "path": path, "content": content }))
+        .map(|((path, _seek), read)| {
+            read.map(|(content, found)| BatchReadFileResponse {
+                path,
+                content,
+                updated_at: found.updated_at,
+                created_at: found.created_at,
+            })
         })
         .collect();
 
-    Ok(Json(json!({ "files": files })))
+    Ok(Json(BatchReadFilesResponse { files }))
 }
 
 /// HEAD /:collection_id/:tenant_id/files/*path

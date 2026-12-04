@@ -26,7 +26,9 @@ http:
         //   "from_line_starts_with": ["---", "+++"],
         //   "to_line_starts_with": "$seek_from_line_starts_with",
         //   "lines_maximum": 100
-        // }
+        // },
+        // "include_updated_at": true,
+        // "include_created_at": true
       }
   auth: inherit
 

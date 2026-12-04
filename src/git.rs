@@ -2923,11 +2923,16 @@ impl GitFiles {
     /// effective window upfront). Unreadable content (invalid UTF-8) is a
     /// hard error for the whole batch, so `None` strictly means "not
     /// found".
+    ///
+    /// `dates` opts every found file into its `updated_at` / `created_at`,
+    /// resolved for the whole batch in one history walk
+    /// ([`GitCommits::files_dates`]) once every content has been read.
     pub fn batch_read_files(
         repo_path: &Path,
         tenant_id: &str,
         file_reads: &[(String, SeekFilter)],
-    ) -> Result<Vec<Option<String>>, AppError> {
+        dates: FileDateOptions,
+    ) -> Result<Vec<Option<(String, FileDates)>>, AppError> {
         tracing::debug!(tenant_id = %tenant_id, count = file_reads.len(), "batch reading files");
 
         let repo = GitUtils::open_tenant_repo(repo_path, tenant_id)?;
@@ -2937,7 +2942,7 @@ impl GitFiles {
 
         let head_tree = head_commit.tree()?;
 
-        file_reads
+        let contents = file_reads
             .iter()
             .map(|(file_path, seek)| {
                 // An order index is invisible here for the same reason it is
@@ -2955,7 +2960,24 @@ impl GitFiles {
                     }
                 }
             })
-            .collect()
+            .collect::<Result<Vec<Option<String>>, AppError>>()?;
+
+        // Only the files that were found are dated: a missing path has no
+        // history worth walking for, and leaving it out keeps the walk from
+        // chasing a name it would never settle.
+        let found_paths: Vec<&str> = file_reads
+            .iter()
+            .zip(&contents)
+            .filter(|(_, content)| content.is_some())
+            .map(|((file_path, _), _)| file_path.as_str())
+            .collect();
+
+        let mut found_dates = GitCommits::files_dates(&repo, &found_paths, dates)?.into_iter();
+
+        Ok(contents
+            .into_iter()
+            .map(|content| content.map(|content| (content, found_dates.next().unwrap_or_default())))
+            .collect())
     }
 
     /// Every file HEAD holds, as a flat list of repo-root-relative paths, plus
@@ -5062,37 +5084,71 @@ impl GitCommits {
     /// Resolves a file's `updated_at` (the most recent commit that touched
     /// it, a move to its current path included) and `created_at` (the commit
     /// that created it, followed backward through every move), each only
-    /// when `dates` asks for it.
-    ///
-    /// One newest-first walk from HEAD answers both, using the same
-    /// per-commit classification as the commit list's `file_path` filter
-    /// ([`Self::file_touch`]), so these dates always agree with the first
-    /// and last entries of that list. It stops as early as it can: at the
-    /// first touch when only `updated_at` is wanted, and at the creating
-    /// commit otherwise — which is the *latest* creation when the path was
-    /// deleted and created again, since that is when this file began.
-    ///
-    /// The caller has already found the file in HEAD's tree, so the walk
-    /// always finds both commits; `None` is returned only for a date that
-    /// was not asked for (or a history whose commits cannot be read).
+    /// when `dates` asks for it. The one-file form of
+    /// [`Self::files_dates`], which documents the walk.
     pub fn file_dates(
         repo: &Repository,
         file_path: &str,
         dates: FileDateOptions,
     ) -> Result<FileDates, AppError> {
-        tracing::debug!(path = %file_path, updated = dates.updated, created = dates.created, "resolving file dates");
+        Ok(Self::files_dates(repo, &[file_path], dates)?
+            .pop()
+            .unwrap_or_default())
+    }
+
+    /// Resolves the dates of several files in one walk, index-aligned with
+    /// `file_paths`. Each path must name a file in HEAD's tree.
+    ///
+    /// One newest-first walk from HEAD answers every file, using the same
+    /// per-commit classification as the commit list's `file_path` filter
+    /// ([`Self::file_touch`]), so these dates always agree with the first
+    /// and last entries of that list. Each file is followed under its own
+    /// name, rewritten when the walk crosses the move that gave it that
+    /// name, and is settled as early as it can be: at its first touch when
+    /// only `updated_at` is wanted, and at its creating commit otherwise —
+    /// the *latest* creation when the path was deleted and created again,
+    /// since that is when this file began. The walk ends once every file
+    /// is settled, so a batch costs what its oldest answer costs rather
+    /// than one walk per file.
+    ///
+    /// A file the walk never settles (only possible for a history whose
+    /// commits cannot be read) keeps `None` for what it is missing.
+    pub fn files_dates(
+        repo: &Repository,
+        file_paths: &[&str],
+        dates: FileDateOptions,
+    ) -> Result<Vec<FileDates>, AppError> {
+        tracing::debug!(
+            count = file_paths.len(),
+            updated = dates.updated,
+            created = dates.created,
+            "resolving file dates"
+        );
+
+        // Per file: the name it is known by at this point of the walk, its
+        // dates so far, and whether it is settled.
+        let mut tracked: Vec<(String, FileDates, bool)> = file_paths
+            .iter()
+            .map(|path| (path.to_string(), FileDates::default(), false))
+            .collect();
+        let mut pending = tracked.len();
+
+        if pending == 0 || !(dates.updated || dates.created) {
+            return Ok(tracked.into_iter().map(|(_, found, _)| found).collect());
+        }
 
         let mut revwalk = repo.revwalk()?;
 
         revwalk.push_head()?;
         revwalk.set_sorting(Sort::TIME | Sort::TOPOLOGICAL)?;
 
-        let mut current_path = file_path.to_string();
-        let mut updated_at = None;
-        let mut created_at = None;
         let mut walked: usize = 0;
 
         for oid_result in revwalk {
+            if pending == 0 {
+                break;
+            }
+
             let Ok(oid) = oid_result else {
                 continue;
             };
@@ -5102,40 +5158,52 @@ impl GitCommits {
 
             walked += 1;
 
-            let Some(touch) = Self::file_touch(repo, &commit, &current_path) else {
-                continue;
-            };
-
             let committed_at = GitUtils::timestamp_from_git_time(commit.time());
 
-            if dates.updated && updated_at.is_none() {
-                updated_at = Some(committed_at);
-            }
+            for (current_path, found, settled) in tracked.iter_mut() {
+                if *settled {
+                    continue;
+                }
 
-            if let FileTouch::Introduced { renamed_from } = touch {
-                match renamed_from {
-                    Some(old_name) => current_path = old_name,
-                    None => {
-                        if dates.created {
-                            created_at = Some(committed_at);
+                let Some(touch) = Self::file_touch(repo, &commit, current_path) else {
+                    continue;
+                };
+
+                if dates.updated && found.updated_at.is_none() {
+                    found.updated_at = Some(committed_at);
+                }
+
+                if let FileTouch::Introduced { renamed_from } = touch {
+                    match renamed_from {
+                        Some(old_name) => *current_path = old_name,
+                        None => {
+                            if dates.created {
+                                found.created_at = Some(committed_at);
+                            }
+
+                            *settled = true;
                         }
-
-                        break;
                     }
                 }
-            }
 
-            if !dates.created && updated_at.is_some() {
-                break;
+                if !dates.created && found.updated_at.is_some() {
+                    *settled = true;
+                }
+
+                if *settled {
+                    pending -= 1;
+                }
             }
         }
 
-        tracing::debug!(path = %file_path, walked = walked, updated_at = ?updated_at, created_at = ?created_at, "file dates resolved");
+        tracing::debug!(
+            count = file_paths.len(),
+            walked = walked,
+            unsettled = pending,
+            "file dates resolved"
+        );
 
-        Ok(FileDates {
-            updated_at,
-            created_at,
-        })
+        Ok(tracked.into_iter().map(|(_, found, _)| found).collect())
     }
 
     /// Runs a rename-detecting diff of a single commit and returns the prior
