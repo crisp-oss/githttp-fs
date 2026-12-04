@@ -1,6 +1,19 @@
 Changelog
 =========
 
+## v1.15.0
+
+### New Features
+
+* Added the `include_updated_at` and `include_created_at` options to the read file route (`GET /v1/:collection_id/:tenant_id/files/*path`), both defaulting to `false`. They add the file's `updated_at` (the date of the last commit that changed or moved it) and `created_at` (the date of the commit that created it, following moves back to the original file) at the end of the response. Each is read from commit history rather than from the tree, so it is opt-in: `updated_at` stops at the file's last change, while `created_at` walks back to the file's creation.
+* Release binaries are now also built for macOS.
+
+### Changes
+
+* Replaced the Paw API client file with an OpenCollection collection (`dev/opencollection/`, opened with Bruno), covering every route with its parameters, response assertions, and Local and SSH Tunnel environments for both the master and the replica.
+* Removed the unused `tower-http` dependency.
+* Updated all dependencies to latest.
+
 ## v1.14.0
 
 ### New Features
