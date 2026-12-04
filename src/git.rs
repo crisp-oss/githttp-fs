@@ -197,9 +197,11 @@ pub struct FileDates {
 enum FileTouch {
     /// Modified, or deleted, under the tracked name.
     Changed,
-    /// Introduced under the tracked name: created by this commit when
-    /// `renamed_from` is `None`, otherwise moved here from that older path,
-    /// which the walk follows from then on.
+    /// Introduced under the tracked name: moved here from `renamed_from`,
+    /// which the walk follows from then on, or created by this commit when
+    /// it is `None`. Only a walk that asked to follow renames can tell the
+    /// two apart; for any other, `renamed_from` is always `None` and means
+    /// "not resolved" rather than "created".
     Introduced { renamed_from: Option<String> },
 }
 
@@ -4961,7 +4963,7 @@ impl GitCommits {
                 Err(_) => continue,
             };
 
-            let Some(touch) = Self::file_touch(&repo, &commit, &current_path) else {
+            let Some(touch) = Self::file_touch(&repo, &commit, &current_path, true) else {
                 continue;
             };
 
@@ -5032,12 +5034,16 @@ impl GitCommits {
     /// "untouched" case without loading any content. Only a commit that
     /// *introduced* the path (present in the commit, absent in its parent)
     /// pays for a rename-detecting diff, to tell "created here" from "moved
-    /// here from an older path". The root commit has no parent: a file
-    /// present in it was created by it.
+    /// here from an older path" — and only when `follow_renames` asks for
+    /// that answer: a walk that stops at the file's last touch whatever it
+    /// was (`updated_at` alone) has no use for it, and the diff compares the
+    /// whole commit, loading blobs to score similarity. The root commit has
+    /// no parent: a file present in it was created by it.
     fn file_touch(
         repo: &Repository,
         commit: &git2::Commit<'_>,
         current_path: &str,
+        follow_renames: bool,
     ) -> Option<FileTouch> {
         let commit_tree = commit.tree().ok()?;
 
@@ -5076,7 +5082,11 @@ impl GitCommits {
             // Introduced by this commit — either created, or renamed from an
             // older path that must be followed backward.
             (Some(_), None) => Some(FileTouch::Introduced {
-                renamed_from: Self::rename_source(repo, &parent_tree, &commit_tree, current_path),
+                renamed_from: if follow_renames {
+                    Self::rename_source(repo, &parent_tree, &commit_tree, current_path)
+                } else {
+                    None
+                },
             }),
         }
     }
@@ -5165,7 +5175,11 @@ impl GitCommits {
                     continue;
                 }
 
-                let Some(touch) = Self::file_touch(repo, &commit, current_path) else {
+                // Moves only need resolving to reach a creation: without
+                // `created_at`, the first touch settles the file whatever it
+                // was, so its rename-detecting diff would be wasted.
+                let Some(touch) = Self::file_touch(repo, &commit, current_path, dates.created)
+                else {
                     continue;
                 };
 

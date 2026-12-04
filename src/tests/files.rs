@@ -2247,3 +2247,37 @@ async fn a_batch_read_carries_only_the_dates_asked_for() {
 
     assert!(offsets.windows(2).all(|pair| pair[0] < pair[1]), "{}", text);
 }
+
+#[tokio::test]
+async fn updated_at_alone_dates_a_moved_file_from_its_move() {
+    // `updated_at` asked for alone skips the rename-detecting diff, so the
+    // move must still be found as the file's last touch without it.
+    let server = TestServer::start().await;
+
+    seed_dated_tree(&server).await;
+
+    server
+        .post(
+            &format!("{}/files/a.md/move", TENANT),
+            json!({ "author": author(), "destination": "moved.md" }),
+        )
+        .await
+        .expect_status(StatusCode::OK);
+
+    let move_date = server
+        .get(&format!("{}/commits?per_page=1", TENANT))
+        .await
+        .json()["commits"][0]["committed_at"]
+        .clone();
+
+    let body = server
+        .get(&format!(
+            "{}/files/moved.md?include_updated_at=true",
+            TENANT
+        ))
+        .await
+        .json();
+
+    assert_eq!(body["updated_at"], move_date);
+    assert!(body.get("created_at").is_none());
+}
