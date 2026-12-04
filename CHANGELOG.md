@@ -1,6 +1,14 @@
 Changelog
 =========
 
+## v1.15.4
+
+### Changes
+
+* File dates (`include_updated_at` / `include_created_at` on the read file route, and `include` on the batch read files route) are now recorded when files change rather than computed from history when read: every commit githttp-fs makes stores the dates of the files it changed in a per-directory `.dates.json` index, in that same commit. Reading a date now costs one small read of the file's directory index, however large the repository's history, instead of a commit-history walk that slowed down sharply on large repositories.
+* A requested date that is not recorded is now returned as `null` instead of being computed. Content written before upgrading has `null` dates until its next change, after which its `created_at` stays `null`, since its creation was never recorded. Files committed to a repository by anything other than githttp-fs are not recorded either.
+* `.dates.json` is a new reserved file name, invisible to every `/files` route like `.order.json`: it cannot be written, moved onto or read through the API, never appears in a commit's detail or statistics, and never triggers a webhook.
+
 ## v1.15.3
 
 ### Changes
