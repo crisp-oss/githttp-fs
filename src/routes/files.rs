@@ -19,7 +19,7 @@ use axum::{
     Json,
 };
 use chrono::{DateTime, Utc};
-use serde::{de::DeserializeOwned, Deserialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use std::collections::HashSet;
@@ -163,6 +163,22 @@ pub struct ReadFileQuery {
     pub seek_lines_maximum: Option<usize>,
     pub include_updated_at: Option<bool>,
     pub include_created_at: Option<bool>,
+}
+
+/// The read route's response. A struct rather than `json!` so the keys keep
+/// this order on the wire (a `json!` object sorts them): the file's identity
+/// and content first, the opt-in history dates last. Each date is left out
+/// entirely when it was not asked for, so a response without the flags is
+/// unchanged.
+#[derive(Serialize)]
+struct ReadFileResponse {
+    path: String,
+    content: String,
+    position: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    updated_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    created_at: Option<DateTime<Utc>>,
 }
 
 /// Query parameters for the existence endpoint.
@@ -703,23 +719,13 @@ pub async fn read_file(
     })
     .await?;
 
-    let mut response = json!({
-        "path": file_path,
-        "content": file.content,
-        "position": file.position,
-    });
-
-    // Present only when asked for, so a response without the flags stays
-    // byte-for-byte what it has always been.
-    if dates.updated {
-        response["updated_at"] = json!(file.updated_at);
-    }
-
-    if dates.created {
-        response["created_at"] = json!(file.created_at);
-    }
-
-    Ok(Json(response))
+    Ok(Json(ReadFileResponse {
+        path: file_path,
+        content: file.content,
+        position: file.position,
+        updated_at: file.updated_at,
+        created_at: file.created_at,
+    }))
 }
 
 /// POST /:collection_id/:tenant_id/batch/files/read

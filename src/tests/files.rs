@@ -2100,3 +2100,36 @@ async fn asking_for_file_dates_does_not_change_a_missing_file_answer() {
         .await
         .expect_status(StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn file_dates_come_last_in_the_read_response() {
+    // The raw body, since a parsed `Value` sorts its keys: identity and
+    // content first, the opt-in dates at the end of the object.
+    let server = TestServer::start().await;
+
+    seed_dated_tree(&server).await;
+
+    let text = server
+        .get(&format!(
+            "{}/files/a.md?include_updated_at=true&include_created_at=true",
+            TENANT
+        ))
+        .await
+        .text;
+
+    let offsets: Vec<usize> = [
+        "\"path\"",
+        "\"content\"",
+        "\"position\"",
+        "\"updated_at\"",
+        "\"created_at\"",
+    ]
+    .iter()
+    .map(|key| {
+        text.find(key)
+            .unwrap_or_else(|| panic!("{} missing: {}", key, text))
+    })
+    .collect();
+
+    assert!(offsets.windows(2).all(|pair| pair[0] < pair[1]), "{}", text);
+}
