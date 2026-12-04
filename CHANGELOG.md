@@ -1,6 +1,12 @@
 Changelog
 =========
 
+## v1.15.2
+
+### New Features
+
+* Added the `include_updated_at` and `include_created_at` options to the batch read files route (`POST /v1/:collection_id/:tenant_id/batch/files/read`), as body keys defaulting to `false`. They carry the same meaning as on the read file route and add `updated_at` / `created_at` at the end of every found file's entry. All the files of a batch are dated by one shared history walk, so a batch costs what its oldest answer costs rather than one walk per file.
+
 ## v1.15.1
 
 ### Bug Fixes
