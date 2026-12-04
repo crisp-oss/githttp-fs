@@ -184,6 +184,14 @@ pub struct FileDateOptions {
     pub created: bool,
 }
 
+/// A file's history dates as [`GitCommits::file_dates`] resolves them, each
+/// `None` when it was not asked for.
+#[derive(Debug, Default)]
+pub struct FileDates {
+    pub updated_at: Option<DateTime<Utc>>,
+    pub created_at: Option<DateTime<Utc>>,
+}
+
 /// How one commit touched a file, as seen while walking history backward
 /// under the file's name at that point of the walk.
 enum FileTouch {
@@ -2891,10 +2899,13 @@ impl GitFiles {
         let (directory, name) = order::split_parent(file_path);
         let position = GitOrder::entry_position(&repo, &head_tree, directory, name);
 
-        let (updated_at, created_at) = if dates.updated || dates.created {
+        let FileDates {
+            updated_at,
+            created_at,
+        } = if dates.updated || dates.created {
             GitCommits::file_dates(&repo, file_path, dates)?
         } else {
-            (None, None)
+            FileDates::default()
         };
 
         Ok(FileRead {
@@ -5051,7 +5062,7 @@ impl GitCommits {
     /// Resolves a file's `updated_at` (the most recent commit that touched
     /// it, a move to its current path included) and `created_at` (the commit
     /// that created it, followed backward through every move), each only
-    /// when `dates` asks for it. Returned as `(updated_at, created_at)`.
+    /// when `dates` asks for it.
     ///
     /// One newest-first walk from HEAD answers both, using the same
     /// per-commit classification as the commit list's `file_path` filter
@@ -5068,7 +5079,7 @@ impl GitCommits {
         repo: &Repository,
         file_path: &str,
         dates: FileDateOptions,
-    ) -> Result<(Option<DateTime<Utc>>, Option<DateTime<Utc>>), AppError> {
+    ) -> Result<FileDates, AppError> {
         tracing::debug!(path = %file_path, updated = dates.updated, created = dates.created, "resolving file dates");
 
         let mut revwalk = repo.revwalk()?;
@@ -5121,7 +5132,10 @@ impl GitCommits {
 
         tracing::debug!(path = %file_path, walked = walked, updated_at = ?updated_at, created_at = ?created_at, "file dates resolved");
 
-        Ok((updated_at, created_at))
+        Ok(FileDates {
+            updated_at,
+            created_at,
+        })
     }
 
     /// Runs a rename-detecting diff of a single commit and returns the prior
