@@ -96,6 +96,12 @@ pub async fn list_commits(
         &repo_path.clone(),
         &tenant_id,
         state.config.limits.read_budget(),
+        // A `file_path` filter walks history until the file has filled the
+        // page, which for most files means to the root: one at a time per
+        // tenant (see `AppState::get_history_gate`).
+        file_path
+            .is_some()
+            .then(|| state.get_history_gate(&format!("{}/{}", collection_id, tenant_id))),
         move || {
             git::GitCommits::list_commits(
                 &repo_path,
@@ -145,6 +151,7 @@ pub async fn get_commit(
         &repo_path.clone(),
         &tenant_id,
         state.config.limits.read_budget(),
+        None,
         move || git::GitCommits::get_commit(&repo_path, &tenant_id_for_task, &sha),
     )
     .await?;

@@ -49,6 +49,10 @@ use crate::replication::{
 /// thread pool — which a std mutex guard cannot legally do.
 pub type RepoLock = Arc<Mutex<()>>;
 
+/// One permit per tenant for the reads whose cost grows with the length of
+/// its history (see [`AppState::get_history_gate`]).
+pub type HistoryGate = Arc<tokio::sync::Semaphore>;
+
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<Config>,
@@ -91,6 +95,9 @@ pub struct AppState {
     /// what "one tenant" means. `DashMap` gives lock-free-ish concurrent
     /// access without a global mutex around the map itself.
     repo_locks: Arc<DashMap<String, RepoLock>>,
+    /// Lazily-created gate per tenant for history walks, keyed like
+    /// `repo_locks`.
+    history_gates: Arc<DashMap<String, HistoryGate>>,
 }
 
 impl AppState {
@@ -119,6 +126,7 @@ impl AppState {
             issues,
             config,
             repo_locks: Arc::new(DashMap::new()),
+            history_gates: Arc::new(DashMap::new()),
         }
     }
 
@@ -132,6 +140,24 @@ impl AppState {
         self.repo_locks
             .entry(tenant_id.to_string())
             .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    /// Returns the history gate of a tenant, creating it on first access.
+    ///
+    /// A walk of a tenant's history — a `file_path` commit listing, a
+    /// date-filtered file listing — costs what that history holds, and
+    /// concurrent walks of the same tenant do not share the work: each reads
+    /// the same objects through the same packfile, whose per-read mutexes
+    /// they then contend on. Twelve concurrent walks that each take a second
+    /// and a half alone take twenty-five seconds each together, most of it
+    /// spent switching between threads. Run one at a time, they finish in
+    /// turn at the cost of one. Walks of different tenants never wait for
+    /// each other. Never removed, for the same reason as the write locks.
+    pub fn get_history_gate(&self, tenant_key: &str) -> HistoryGate {
+        self.history_gates
+            .entry(tenant_key.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(1)))
             .clone()
     }
 }

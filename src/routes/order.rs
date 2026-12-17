@@ -175,6 +175,7 @@ async fn read(
         &repo_path.clone(),
         &tenant_id,
         state.config.limits.read_budget(),
+        None,
         move || git::GitOrder::read_order(&repo_path, &tenant_id_for_task, &directory_for_task),
     )
     .await?;
