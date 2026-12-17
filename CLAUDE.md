@@ -51,7 +51,7 @@ Rules that hold everywhere, in one line each:
 - All routes are under `/v1` behind `Authorization: Bearer <api_key>`; only `GET /v1/_health/{status,replication}` are public, nested outside both middleware layers.
 - Git never appears in the API surface; `:sha` accepts hexadecimal only.
 - HEAD's tree is authoritative, never the working tree; commits are built with `TreeUpdateBuilder`, not the index.
-- Writes take the per-tenant mutex (`"collection_id/tenant_id"`), run in `spawn_blocking`, and enqueue their hook job while the lock is held; reads never lock. Lock entries are never removed.
+- Writes take the per-tenant mutex (`"collection_id/tenant_id"`), run in `spawn_blocking`, and enqueue their hook job while the lock is held; reads never take it. A read that walks history (`file_path` commit listing, date-filtered listing) takes the tenant's history gate instead, one at a time per tenant. Lock and gate entries are never removed.
 - An unchanged write is a no-op: no commit, no hook, HEAD's sha in the response.
 - One hook per file, never batched; strictly ordered per repository, concurrent across repositories; order events after file events.
 - Separate routes and git functions rather than mode flags (revert/rollback, `delete_file`/`delete_directory`, `/order` vs `/files`); body flags shape writes, query parameters shape reads; opt-in flags permit, never force.

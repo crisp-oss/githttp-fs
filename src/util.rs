@@ -9,6 +9,8 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use crate::state::HistoryGate;
+
 use crate::error::AppError;
 
 /// Runs a blocking closure on Tokio's blocking thread pool, returning the
@@ -55,10 +57,18 @@ where
 /// spent waiting for a thread counts too: the budget bounds how long the
 /// caller waits, and a saturated pool sheds reads rather than queueing them
 /// behind each other.
+///
+/// `gate` is the tenant's history gate ([`crate::state::AppState::get_history_gate`])
+/// for a read that walks history, `None` for every other read. Waiting for it
+/// counts against the same budget, and its permit is held by the blocking
+/// task itself rather than by this future, so it is released when the walk
+/// actually stops — a caller that hangs up does not let the next walk start
+/// beside one still running.
 pub async fn run_tenant_read<F, T>(
     repo_path: &Path,
     tenant_id: &str,
     budget: Option<Duration>,
+    gate: Option<HistoryGate>,
     blocking_fn: F,
 ) -> Result<T, AppError>
 where
@@ -67,7 +77,37 @@ where
 {
     let deadline = budget.map(|budget| (Instant::now() + budget, budget));
 
+    let permit = match gate {
+        None => None,
+        Some(gate) => {
+            let acquired = match deadline {
+                Some((at, budget)) => tokio::time::timeout_at(
+                    tokio::time::Instant::from_std(at),
+                    gate.acquire_owned(),
+                )
+                .await
+                .map_err(|_elapsed| {
+                    tracing::warn!(
+                        tenant_id = %tenant_id,
+                        budget_ms = budget.as_millis() as u64,
+                        "history walk spent its budget waiting for its tenant's gate"
+                    );
+
+                    AppError::ReadTimedOut {
+                        budget_ms: budget.as_millis() as u64,
+                    }
+                })?,
+                None => gate.acquire_owned().await,
+            };
+
+            // The gate is never closed, so acquiring only fails on a bug.
+            Some(acquired.map_err(|err| AppError::TaskFailed(err.to_string()))?)
+        }
+    };
+
     let outcome = run_blocking(move || {
+        let _permit = permit;
+
         crate::budget::within(deadline, || {
             // A read that waited out its whole budget in the queue does not
             // start at all.

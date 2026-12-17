@@ -557,6 +557,10 @@ pub async fn list_files(
         &repo_path.clone(),
         &tenant_id,
         state.config.limits.read_budget(),
+        // A date filter walks history (see `AppState::get_history_gate`).
+        date_filter
+            .is_some()
+            .then(|| state.get_history_gate(&format!("{}/{}", collection_id, tenant_id))),
         move || {
             git::GitFiles::list_files(
                 &repo_path,
@@ -649,6 +653,7 @@ pub async fn count_files(
         &repo_path.clone(),
         &tenant_id,
         state.config.limits.read_budget(),
+        None,
         move || {
             git::GitFiles::count_files(
                 &repo_path,
@@ -755,6 +760,7 @@ pub async fn read_file(
         &repo_path.clone(),
         &tenant_id,
         state.config.limits.read_budget(),
+        None,
         move || {
             git::GitFiles::read_file(
                 &repo_path,
@@ -880,6 +886,7 @@ pub async fn batch_read_files(
         &repo_path.clone(),
         &tenant_id,
         state.config.limits.read_budget(),
+        None,
         move || {
             git::GitFiles::batch_read_files(
                 &repo_path,
@@ -951,6 +958,7 @@ pub async fn file_exists(
         &repo_path.clone(),
         &tenant_id,
         state.config.limits.read_budget(),
+        None,
         move || git::GitFiles::path_kind(&repo_path, &tenant_id_for_task, &file_path_for_task),
     )
     .await?;
