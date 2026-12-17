@@ -257,6 +257,47 @@ async fn a_deleted_file_has_empty_content_in_the_detail() {
 }
 
 #[tokio::test]
+async fn files_of_identical_content_each_carry_their_own_diff_in_the_detail() {
+    // Every file of a commit has its own `diff`, even when two of them held
+    // the same content — a folder deleted with two identical files in it is
+    // two deletions, each showing the line it removed.
+    let server = TestServer::start().await;
+
+    server.write_file(TENANT, "folder/a.md", "same").await;
+    server.write_file(TENANT, "folder/b.md", "same").await;
+
+    let response = server
+        .delete(
+            &format!("{}/files/folder", TENANT),
+            json!({ "author": author(), "allow_prefix_path_recurse": true }),
+        )
+        .await;
+
+    response.expect_status(StatusCode::OK);
+
+    let sha = response.json()["commit_sha"].as_str().unwrap().to_string();
+
+    let detail = server
+        .get(&format!("{}/commits/{}", TENANT, sha))
+        .await
+        .json();
+
+    let files = detail["files"].as_array().unwrap();
+
+    assert_eq!(files.len(), 2);
+
+    for file in files {
+        assert_eq!(file["change"], "deleted");
+        assert!(
+            file["diff"].as_str().unwrap().contains("-same"),
+            "{} has no diff of its own: {:?}",
+            file["path"],
+            file["diff"]
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_sha_parameter_accepts_only_hexadecimal() {
     // Revspecs must never reach a lookup: no git semantics leak through the
     // API, and a history-search denial of service is impossible.
