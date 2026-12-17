@@ -464,6 +464,142 @@ impl GitUtils {
         Ok(revwalk)
     }
 
+    /// Diffs `old` → `new` the way `diff_tree_to_tree` does, at the cost of
+    /// what changed rather than of the whole tree.
+    ///
+    /// libgit2's tree-to-tree diff iterates both trees file by file: it does
+    /// not skip a sub-tree whose id is the same on both sides, so diffing a
+    /// one-file commit of a tenant holding a hundred thousand files compares
+    /// two hundred thousand entries. [`Self::changed_paths`] finds the paths
+    /// that differ by comparing ids and descending only where they differ, and
+    /// the diff is then scoped to exactly those paths — the same deltas, in
+    /// the same order, so rename detection run on the result sees the same
+    /// candidates. `disable_pathspec_match` makes the pathspec a literal path
+    /// list, which is also what lets libgit2 prune its tree walk to it.
+    ///
+    /// The root commit (`old` absent) diffs against nothing: every file it
+    /// holds is in the diff anyway.
+    fn diff_trees<'r>(
+        repo: &'r Repository,
+        old: Option<&git2::Tree<'_>>,
+        new: &git2::Tree<'_>,
+    ) -> Result<git2::Diff<'r>, AppError> {
+        let mut options = DiffOptions::new();
+
+        options.include_untracked(false);
+
+        let Some(old) = old else {
+            return Ok(repo.diff_tree_to_tree(None, Some(new), Some(&mut options))?);
+        };
+
+        let mut changed = Vec::new();
+
+        Self::changed_paths(repo, Some(old), Some(new), "", &mut changed)?;
+
+        // An empty pathspec means "everything": a commit that changed nothing
+        // gets the empty diff of nothing against nothing instead.
+        if changed.is_empty() {
+            return Ok(repo.diff_tree_to_tree(None, None, Some(&mut options))?);
+        }
+
+        options.disable_pathspec_match(true);
+
+        for path in &changed {
+            options.pathspec(path);
+        }
+
+        Ok(repo.diff_tree_to_tree(Some(old), Some(new), Some(&mut options))?)
+    }
+
+    /// [`Self::diff_trees`] with renames detected — the one rename-detecting
+    /// diff of a single commit, shared by the commit detail, its statistics,
+    /// revert, rollback, and the file history walk's rename check.
+    fn diff_with_renames<'r>(
+        repo: &'r Repository,
+        old: Option<&git2::Tree<'_>>,
+        new: &git2::Tree<'_>,
+    ) -> Result<git2::Diff<'r>, AppError> {
+        let mut diff = Self::diff_trees(repo, old, new)?;
+
+        diff.find_similar(Some(DiffFindOptions::new().renames(true)))?;
+
+        Ok(diff)
+    }
+
+    /// Appends to `out` every non-tree path under `prefix` whose entry differs
+    /// between `old` and `new` (either side may be absent), reading only the
+    /// sub-trees whose ids differ.
+    fn changed_paths(
+        repo: &Repository,
+        old: Option<&git2::Tree<'_>>,
+        new: Option<&git2::Tree<'_>>,
+        prefix: &str,
+        out: &mut Vec<String>,
+    ) -> Result<(), AppError> {
+        let mut names: BTreeMap<
+            Vec<u8>,
+            (
+                Option<git2::TreeEntry<'static>>,
+                Option<git2::TreeEntry<'static>>,
+            ),
+        > = BTreeMap::new();
+
+        for entry in old.into_iter().flat_map(|tree| tree.iter()) {
+            names.entry(entry.name_bytes().to_vec()).or_default().0 = Some(entry.to_owned());
+        }
+
+        for entry in new.into_iter().flat_map(|tree| tree.iter()) {
+            names.entry(entry.name_bytes().to_vec()).or_default().1 = Some(entry.to_owned());
+        }
+
+        for (name, (before, after)) in names {
+            if let (Some(before), Some(after)) = (&before, &after) {
+                if before.id() == after.id() && before.filemode() == after.filemode() {
+                    continue;
+                }
+            }
+
+            let path = format!("{}{}", prefix, String::from_utf8_lossy(&name));
+            let is_tree = |entry: &Option<git2::TreeEntry<'_>>| {
+                entry
+                    .as_ref()
+                    .is_some_and(|entry| entry.kind() == Some(git2::ObjectType::Tree))
+            };
+
+            // A side that is a file (or absent) contributes its own path; a
+            // side that is a tree contributes the paths below it.
+            if [&before, &after]
+                .into_iter()
+                .any(|entry| entry.is_some() && !is_tree(entry))
+            {
+                out.push(path.clone());
+            }
+
+            if is_tree(&before) || is_tree(&after) {
+                let subtree = |entry: &Option<git2::TreeEntry<'_>>| -> Result<Option<git2::Tree<'_>>, AppError> {
+                    match entry {
+                        Some(entry) if entry.kind() == Some(git2::ObjectType::Tree) => {
+                            Ok(Some(repo.find_tree(entry.id())?))
+                        }
+                        _ => Ok(None),
+                    }
+                };
+
+                let (old_subtree, new_subtree) = (subtree(&before)?, subtree(&after)?);
+
+                Self::changed_paths(
+                    repo,
+                    old_subtree.as_ref(),
+                    new_subtree.as_ref(),
+                    &format!("{}/", path),
+                    out,
+                )?;
+            }
+        }
+
+        Ok(())
+    }
+
     /// Builds the git author/committer signature from the caller-supplied
     /// identity, timestamped "now". This is the single place where the
     /// non-empty checks on `author.name`/`author.email` are enforced — every
@@ -5010,9 +5146,10 @@ impl GitDates {
     /// its previous index plus this commit's changes. An index left empty is
     /// removed, so it never keeps an otherwise empty folder alive.
     ///
-    /// Cost: a tree-to-tree diff, which skips every subtree whose oid did not
-    /// change (O(path depth) for a single-file write), plus one small blob
-    /// read and write per directory changed. No history is ever walked.
+    /// Cost: a tree-to-tree diff scoped to what changed
+    /// ([`GitUtils::diff_trees`], O(path depth) for a single-file write),
+    /// plus one small blob read and write per directory changed. No history
+    /// is ever walked.
     fn stamp<'r>(
         repo: &'r Repository,
         parent_tree: &git2::Tree<'_>,
@@ -5022,7 +5159,7 @@ impl GitDates {
     ) -> Result<git2::Tree<'r>, AppError> {
         let now = GitUtils::timestamp_from_git_time(signature.when());
 
-        let diff = repo.diff_tree_to_tree(Some(parent_tree), Some(tree), None)?;
+        let diff = GitUtils::diff_trees(repo, Some(parent_tree), tree)?;
 
         let mut directories: BTreeMap<String, dates::DatesIndex> = BTreeMap::new();
         let mut added: Vec<(String, Oid)> = Vec::new();
@@ -5512,19 +5649,7 @@ impl GitCommits {
         commit_tree: &git2::Tree<'_>,
         current_path: &str,
     ) -> Option<String> {
-        let mut diff_opts = DiffOptions::new();
-
-        diff_opts.include_untracked(false);
-
-        let mut diff = repo
-            .diff_tree_to_tree(Some(parent_tree), Some(commit_tree), Some(&mut diff_opts))
-            .ok()?;
-
-        let mut find_opts = DiffFindOptions::new();
-
-        find_opts.renames(true);
-
-        diff.find_similar(Some(&mut find_opts)).ok()?;
+        let diff = GitUtils::diff_with_renames(repo, Some(parent_tree), commit_tree).ok()?;
 
         for index in 0..diff.deltas().count() {
             let Some(delta) = diff.get_delta(index) else {
@@ -5577,21 +5702,7 @@ impl GitCommits {
             None
         };
 
-        let mut diff_options = DiffOptions::new();
-
-        diff_options.include_untracked(false);
-
-        let mut diff = repo.diff_tree_to_tree(
-            parent_tree.as_ref(),
-            Some(&commit_tree),
-            Some(&mut diff_options),
-        )?;
-
-        let mut find_options = DiffFindOptions::new();
-
-        find_options.renames(true);
-
-        diff.find_similar(Some(&mut find_options))?;
+        let diff = GitUtils::diff_with_renames(repo, parent_tree.as_ref(), &commit_tree)?;
 
         GitUtils::content_statistics(&diff)
     }
@@ -5640,22 +5751,7 @@ impl GitCommits {
             "diffing commit against parent"
         );
 
-        let mut diff_options = DiffOptions::new();
-
-        diff_options.include_untracked(false);
-
-        let mut diff = repo.diff_tree_to_tree(
-            parent_tree.as_ref(),
-            Some(&commit_tree),
-            Some(&mut diff_options),
-        )?;
-
-        // Enable rename detection so moved files are identified correctly.
-        let mut find_options = DiffFindOptions::new();
-
-        find_options.renames(true);
-
-        diff.find_similar(Some(&mut find_options))?;
+        let diff = GitUtils::diff_with_renames(&repo, parent_tree.as_ref(), &commit_tree)?;
 
         let statistics = GitUtils::content_statistics(&diff)?;
 
@@ -5862,13 +5958,7 @@ impl GitCommits {
         // Reverting means applying each change in reverse.
         tracing::trace!(tenant_id = %tenant_id, sha = %sha, "computing diff for revert");
 
-        let mut diff = repo.diff_tree_to_tree(Some(&parent_tree), Some(&commit_tree), None)?;
-
-        let mut find_options = DiffFindOptions::new();
-
-        find_options.renames(true);
-
-        diff.find_similar(Some(&mut find_options))?;
+        let diff = GitUtils::diff_with_renames(&repo, Some(&parent_tree), &commit_tree)?;
 
         let raw_deltas: Vec<DeltaRecord> = (0..diff.deltas().count())
             .filter_map(|index| diff.get_delta(index))
@@ -6185,13 +6275,7 @@ impl GitCommits {
             _ => Some(target_commit.parent(0)?.tree()?),
         };
 
-        let mut diff = repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&target_tree), None)?;
-
-        let mut find_options = DiffFindOptions::new();
-
-        find_options.renames(true);
-
-        diff.find_similar(Some(&mut find_options))?;
+        let diff = GitUtils::diff_with_renames(&repo, parent_tree.as_ref(), &target_tree)?;
 
         let raw_deltas: Vec<DeltaRecord> = (0..diff.deltas().count())
             .filter_map(|index| diff.get_delta(index))
