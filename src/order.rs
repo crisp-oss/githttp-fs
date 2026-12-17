@@ -186,7 +186,8 @@ pub fn validate_order(order: &[String], allow_hidden_files: bool) -> Result<(), 
         });
     }
 
-    let mut seen: Vec<&str> = Vec::with_capacity(order.len());
+    let mut seen: std::collections::HashSet<&str> =
+        std::collections::HashSet::with_capacity(order.len());
 
     for entry in order {
         let name = entry_name(entry);
@@ -244,13 +245,11 @@ pub fn validate_order(order: &[String], allow_hidden_files: bool) -> Result<(), 
             });
         }
 
-        if seen.contains(&name) {
+        if !seen.insert(name) {
             return Err(AppError::InvalidOperation {
                 reason: format!("order entries must be unique: '{}' is listed twice", name),
             });
         }
-
-        seen.push(name);
     }
 
     Ok(())
