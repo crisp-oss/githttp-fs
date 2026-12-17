@@ -536,46 +536,90 @@ impl GitUtils {
         prefix: &str,
         out: &mut Vec<String>,
     ) -> Result<(), AppError> {
-        let mut names: BTreeMap<
-            Vec<u8>,
-            (
-                Option<git2::TreeEntry<'static>>,
-                Option<git2::TreeEntry<'static>>,
-            ),
-        > = BTreeMap::new();
+        Self::for_each_change(repo, old, new, prefix, &|_| true, &mut |path, _added| {
+            out.push(path)
+        })
+    }
 
-        for entry in old.into_iter().flat_map(|tree| tree.iter()) {
-            names.entry(entry.name_bytes().to_vec()).or_default().0 = Some(entry.to_owned());
-        }
+    /// Calls `visit` with every non-tree path under `prefix` whose entry
+    /// differs between `old` and `new` (either side may be absent), and
+    /// whether a tree-to-tree diff would report it as *added*: present as a
+    /// file on the new side only, or as a file of another type (a regular file
+    /// replacing a symlink) — the same split libgit2 makes when it is not
+    /// asked for type changes.
+    ///
+    /// Only sub-trees whose ids differ are read, and of those only the ones
+    /// `descend` accepts (it is given the directory's path, without a trailing
+    /// slash). The two trees are merge-joined in git's own entry order, where a
+    /// directory sorts as if its name ended in `/`, so a level costs one pass
+    /// over its entries and no allocation per unchanged entry.
+    fn for_each_change(
+        repo: &Repository,
+        old: Option<&git2::Tree<'_>>,
+        new: Option<&git2::Tree<'_>>,
+        prefix: &str,
+        descend: &dyn Fn(&str) -> bool,
+        visit: &mut dyn FnMut(String, bool),
+    ) -> Result<(), AppError> {
+        let mut before_entries = old.into_iter().flat_map(|tree| tree.iter()).peekable();
+        let mut after_entries = new.into_iter().flat_map(|tree| tree.iter()).peekable();
 
-        for entry in new.into_iter().flat_map(|tree| tree.iter()) {
-            names.entry(entry.name_bytes().to_vec()).or_default().1 = Some(entry.to_owned());
-        }
+        loop {
+            let order = match (before_entries.peek(), after_entries.peek()) {
+                (None, None) => break,
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (Some(before), Some(after)) => Self::tree_entry_order(before, after),
+            };
 
-        for (name, (before, after)) in names {
+            let (before, after) = match order {
+                std::cmp::Ordering::Less => (before_entries.next(), None),
+                std::cmp::Ordering::Greater => (None, after_entries.next()),
+                std::cmp::Ordering::Equal => (before_entries.next(), after_entries.next()),
+            };
+
             if let (Some(before), Some(after)) = (&before, &after) {
                 if before.id() == after.id() && before.filemode() == after.filemode() {
                     continue;
                 }
             }
 
+            let Some(name) = before
+                .as_ref()
+                .or(after.as_ref())
+                .map(|entry| entry.name_bytes().to_vec())
+            else {
+                continue;
+            };
+
             let path = format!("{}{}", prefix, String::from_utf8_lossy(&name));
+
             let is_tree = |entry: &Option<git2::TreeEntry<'_>>| {
                 entry
                     .as_ref()
                     .is_some_and(|entry| entry.kind() == Some(git2::ObjectType::Tree))
             };
+            let file_mode = |entry: &Option<git2::TreeEntry<'_>>| {
+                entry
+                    .as_ref()
+                    .filter(|entry| entry.kind() != Some(git2::ObjectType::Tree))
+                    .map(|entry| entry.filemode() & 0o170000)
+            };
 
-            // A side that is a file (or absent) contributes its own path; a
-            // side that is a tree contributes the paths below it.
-            if [&before, &after]
-                .into_iter()
-                .any(|entry| entry.is_some() && !is_tree(entry))
-            {
-                out.push(path.clone());
+            // A side that is a file contributes its own path; a side that is a
+            // tree contributes the paths below it. Both sides are files of the
+            // same name only when the join matched them, so a path is visited
+            // once.
+            match (file_mode(&before), file_mode(&after)) {
+                (None, None) => {}
+                (before_mode, after_mode) => {
+                    let added = after_mode.is_some() && before_mode != after_mode;
+
+                    visit(path.clone(), added);
+                }
             }
 
-            if is_tree(&before) || is_tree(&after) {
+            if (is_tree(&before) || is_tree(&after)) && descend(&path) {
                 let subtree = |entry: &Option<git2::TreeEntry<'_>>| -> Result<Option<git2::Tree<'_>>, AppError> {
                     match entry {
                         Some(entry) if entry.kind() == Some(git2::ObjectType::Tree) => {
@@ -587,17 +631,42 @@ impl GitUtils {
 
                 let (old_subtree, new_subtree) = (subtree(&before)?, subtree(&after)?);
 
-                Self::changed_paths(
+                Self::for_each_change(
                     repo,
                     old_subtree.as_ref(),
                     new_subtree.as_ref(),
                     &format!("{}/", path),
-                    out,
+                    descend,
+                    visit,
                 )?;
             }
         }
 
         Ok(())
+    }
+
+    /// Git's order of two entries of one tree: byte order of their names, a
+    /// directory comparing as if its name ended in `/`.
+    fn tree_entry_order(
+        before: &git2::TreeEntry<'_>,
+        after: &git2::TreeEntry<'_>,
+    ) -> std::cmp::Ordering {
+        let (left, right) = (before.name_bytes(), after.name_bytes());
+        let common = left.len().min(right.len());
+
+        left[..common].cmp(&right[..common]).then_with(|| {
+            let next = |name: &[u8], entry: &git2::TreeEntry<'_>| {
+                name.get(common).copied().unwrap_or(
+                    if entry.kind() == Some(git2::ObjectType::Tree) {
+                        b'/'
+                    } else {
+                        0
+                    },
+                )
+            };
+
+            next(left, before).cmp(&next(right, after))
+        })
     }
 
     /// Builds the git author/committer signature from the caller-supplied
@@ -2766,13 +2835,8 @@ impl GitFiles {
             return Ok((HashSet::new(), false));
         }
 
-        let (dates, exhausted) = Self::file_dates(
-            repo,
-            &full_paths,
-            date_filter.kind,
-            path_prefix.filter(|prefix| !prefix.is_empty()),
-            date_filter.budget,
-        )?;
+        let (dates, exhausted) =
+            Self::file_dates(repo, &full_paths, date_filter.kind, date_filter.budget)?;
 
         Ok((
             flat.iter()
@@ -2829,22 +2893,18 @@ impl GitFiles {
     /// added, deleted and added again can be left holding the later of its
     /// two additions, which is a *wrong* date rather than a missing one.
     ///
-    /// `scope` is the listing's `prefix_path`, and every requested path lives
-    /// under it. Handing it to the diff as a pathspec is what keeps a scoped
-    /// listing cheap: without it each commit is diffed in full and the deltas
-    /// of every *other* directory are produced only to be discarded here, so a
-    /// repository holding one sub-tree per locale pays for all of them on
-    /// every commit of its history. With it, libgit2 prunes the tree walk to
-    /// the sub-tree in scope and never reads the objects behind the rest.
-    /// `disable_pathspec_match` is what makes that pruning happen at all —
-    /// libgit2 hands the pathspec to its tree iterators only when it is set,
-    /// and matching then compares literal path prefixes rather than globs,
-    /// which is what a directory path should mean here anyway.
+    /// Each commit is compared with its parent by tree ids
+    /// ([`GitUtils::for_each_change`]), descending only into the directories
+    /// that hold a requested path and, of those, only into the ones whose id
+    /// changed. A commit therefore costs the directories it changed on the
+    /// way to the requested files — not the size of the tenant, and not the
+    /// directories outside the listing: `prefix_path`, `file_paths` and name
+    /// filters all narrow the walk through the paths they select, without a
+    /// rule of their own.
     fn file_dates(
         repo: &Repository,
         paths: &HashSet<String>,
         kind: DateKind,
-        scope: Option<&str>,
         budget: Option<Duration>,
     ) -> Result<(HashMap<String, DateTime<Utc>>, bool), AppError> {
         let mut dates: HashMap<String, DateTime<Utc>> = HashMap::new();
@@ -2862,16 +2922,20 @@ impl GitFiles {
 
         let revwalk = GitUtils::history_walk(repo)?;
 
-        // Built once and reused: the options are the same for every commit,
-        // and a scoped walk would otherwise re-allocate its pathspec on each
-        // of them.
-        let mut diff_options = DiffOptions::new();
+        // Every directory holding a requested path: the only ones a commit's
+        // changes are looked for in.
+        let mut directories: HashSet<&str> = HashSet::new();
 
-        diff_options.include_untracked(false);
+        for path in paths {
+            let mut rest = path.as_str();
 
-        if let Some(scope) = scope {
-            diff_options.disable_pathspec_match(true);
-            diff_options.pathspec(scope);
+            while let Some((parent, _name)) = rest.rsplit_once('/') {
+                if !directories.insert(parent) {
+                    break;
+                }
+
+                rest = parent;
+            }
         }
 
         for oid_result in revwalk {
@@ -2882,9 +2946,9 @@ impl GitFiles {
             }
 
             // The safety timer, checked per commit because a commit is the
-            // unit of work here — one tree-to-tree diff, bounded by what that
-            // commit changed inside the scope. Whatever has been dated by now
-            // is kept: the caller is told the answer is partial rather than
+            // unit of work here — bounded by what that commit changed inside
+            // the directories in scope. Whatever has been dated by now is
+            // kept: the caller is told the answer is partial rather than
             // handed an error, since a listing that arrives short is more use
             // than none at all.
             if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
@@ -2910,37 +2974,32 @@ impl GitFiles {
                 continue;
             };
 
-            // The root commit has no parent — diff against an empty tree
-            // (`None`), so its entries register as additions.
+            // The root commit has no parent — compare against nothing, so its
+            // entries register as additions.
             let parent_tree = commit.parent(0).and_then(|parent| parent.tree()).ok();
 
-            let diff = match repo.diff_tree_to_tree(
+            let mut touched: Vec<(String, bool)> = Vec::new();
+
+            let compared = GitUtils::for_each_change(
+                repo,
                 parent_tree.as_ref(),
                 Some(&commit_tree),
-                Some(&mut diff_options),
-            ) {
-                Ok(diff) => diff,
-                Err(_) => continue,
-            };
+                "",
+                &|directory| directories.contains(directory),
+                &mut |path, added| {
+                    if paths.contains(&path) {
+                        touched.push((path, added));
+                    }
+                },
+            );
+
+            if compared.is_err() {
+                continue;
+            }
 
             let commit_time = GitUtils::timestamp_from_git_time(commit.time());
 
-            for delta in diff.deltas() {
-                // A delete carries the path only on the old side; every other
-                // status carries it on the new side.
-                let Some(path) = delta
-                    .new_file()
-                    .path()
-                    .or_else(|| delta.old_file().path())
-                    .map(|path| path.to_string_lossy().into_owned())
-                else {
-                    continue;
-                };
-
-                if !paths.contains(&path) {
-                    continue;
-                }
-
+            for (path, added) in touched {
                 match kind {
                     // Newest-first, so the first touch seen is the latest.
                     DateKind::Updated => {
@@ -2949,7 +3008,7 @@ impl GitFiles {
                     // Keep overwriting on each older addition so the final
                     // value is the earliest introduction of the path.
                     DateKind::Created => {
-                        if delta.status() == Delta::Added {
+                        if added {
                             dates.insert(path, commit_time);
                         }
                     }
