@@ -48,9 +48,7 @@
 
 use chrono::{DateTime, Utc};
 use git2::build::{CheckoutBuilder, TreeUpdateBuilder};
-use git2::{
-    Delta, DiffFindOptions, DiffFormat, DiffOptions, FileMode, Oid, Repository, Signature, Sort,
-};
+use git2::{Delta, DiffFindOptions, DiffOptions, FileMode, Oid, Repository, Signature, Sort};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
@@ -822,9 +820,16 @@ impl GitUtils {
                     path: file_path.to_string(),
                 })?;
 
-        let blob = repo.find_blob(tree_entry.id())?;
+        Self::blob_content(repo, tree_entry.id(), file_path)
+    }
 
-        tracing::trace!(path = %file_path, blob_id = %tree_entry.id(), size = blob.size(), "blob found");
+    /// Reads blob `oid` and decodes it as UTF-8, naming `file_path` in the
+    /// `422` when it is not — for a caller that already holds the blob's id,
+    /// and so need not resolve its path through a tree again.
+    fn blob_content(repo: &Repository, oid: Oid, file_path: &str) -> Result<String, AppError> {
+        let blob = repo.find_blob(oid)?;
+
+        tracing::trace!(path = %file_path, blob_id = %oid, size = blob.size(), "blob found");
 
         std::str::from_utf8(blob.content())
             .map(|text| text.to_string())
@@ -5814,9 +5819,11 @@ impl GitCommits {
 
         let statistics = GitUtils::content_statistics(&diff)?;
 
-        let records: Vec<DeltaRecord> = (0..diff.deltas().count())
-            .filter_map(|index| diff.get_delta(index))
-            .map(|delta| {
+        // Each record keeps the index of its delta in the diff, which is how
+        // its patch is found below.
+        let records: Vec<(usize, DeltaRecord)> = (0..diff.deltas().count())
+            .filter_map(|index| diff.get_delta(index).map(|delta| (index, delta)))
+            .map(|(index, delta)| {
                 tracing::trace!(
                     tenant_id = %tenant_id,
                     sha = %sha,
@@ -5825,61 +5832,66 @@ impl GitCommits {
                     new_path = ?delta.new_file().path(),
                     "processing diff delta"
                 );
-                DeltaRecord {
-                    status: delta.status(),
-                    old_oid: delta.old_file().id(),
-                    new_oid: delta.new_file().id(),
-                    old_path: delta.old_file().path().map(PathBuf::from),
-                    new_path: delta.new_file().path().map(PathBuf::from),
-                }
+                (
+                    index,
+                    DeltaRecord {
+                        status: delta.status(),
+                        old_oid: delta.old_file().id(),
+                        new_oid: delta.new_file().id(),
+                        old_path: delta.old_file().path().map(PathBuf::from),
+                        new_path: delta.new_file().path().map(PathBuf::from),
+                    },
+                )
             })
-            .filter(|record| !record.touches_dates_index())
+            .filter(|(_index, record)| !record.touches_dates_index())
             .collect();
 
         tracing::trace!(tenant_id = %tenant_id, sha = %sha, delta_count = records.len(), "building per-file diffs");
 
-        // Walk the entire patch once and route each line to its delta's bucket.
-        // Linear scan via `position` is fine — commits hold a handful of files.
-        // `diff.print` streams the whole patch through one callback with no
-        // per-file grouping of its own, so each line is matched back to its
-        // delta by the (old oid, new oid) pair.
-        let mut per_file_diffs: Vec<String> = vec![String::new(); records.len()];
+        // Each file's patch is printed from its own delta. Printing the whole
+        // diff through one callback instead hands every line over without
+        // saying which file it belongs to, and matching it back to its file
+        // costs a search of every record per line — quadratic on a commit
+        // touching thousands of files — while files of identical content
+        // cannot be told apart by their blob ids at all.
+        let mut per_file_diffs: Vec<String> = Vec::with_capacity(records.len());
 
-        let printed = diff.print(DiffFormat::Patch, |delta, _hunk, line| {
-            // Returning `false` aborts the print; the budget check right
-            // after it turns that into the timeout error.
-            if budget::expired() {
-                return false;
+        for (index, _record) in &records {
+            budget::check()?;
+
+            let mut bucket = String::new();
+
+            if let Some(mut patch) = git2::Patch::from_diff(&diff, *index)? {
+                let printed = patch.print(&mut |_delta, _hunk, line| {
+                    // Returning `false` aborts the print; the budget check
+                    // right after it turns that into the timeout error.
+                    if budget::expired() {
+                        return false;
+                    }
+
+                    // Content lines get their +/-/space marker re-attached
+                    // (libgit2 strips it from `line.content()`); structural
+                    // lines (hunk headers, file headers) pass through as-is.
+                    match line.origin() {
+                        '+' | '-' | ' ' | '\\' => bucket.push(line.origin()),
+                        _ => {}
+                    }
+
+                    bucket.push_str(std::str::from_utf8(line.content()).unwrap_or(""));
+
+                    true
+                });
+
+                budget::check()?;
+                printed?;
             }
 
-            let key = (delta.old_file().id(), delta.new_file().id());
-
-            if let Some(idx) = records
-                .iter()
-                .position(|record| (record.old_oid, record.new_oid) == key)
-            {
-                let bucket = &mut per_file_diffs[idx];
-
-                // Content lines get their +/-/space marker re-attached
-                // (libgit2 strips it from `line.content()`); structural
-                // lines (hunk headers, file headers) pass through as-is.
-                match line.origin() {
-                    '+' | '-' | ' ' | '\\' => bucket.push(line.origin()),
-                    _ => {}
-                }
-
-                bucket.push_str(std::str::from_utf8(line.content()).unwrap_or(""));
-            }
-
-            true
-        });
-
-        budget::check()?;
-        printed?;
+            per_file_diffs.push(bucket);
+        }
 
         let mut file_details: Vec<CommitFileDetail> = Vec::with_capacity(records.len());
 
-        for (index, record) in records.iter().enumerate() {
+        for (position, (_index, record)) in records.iter().enumerate() {
             budget::check()?;
 
             // Map git's Delta status onto the API's four change labels. The
@@ -5920,10 +5932,16 @@ impl GitCommits {
                 "assembling commit file detail"
             );
 
+            // The delta's new side *is* the entry at `file_path` in the
+            // commit's tree: reading it by id skips resolving the path from
+            // the root once per file, which re-parses every directory on the
+            // way — libgit2 caches no tree larger than 4 KiB, so a commit
+            // moving a folder of thousands of files would parse that folder's
+            // tree once per file it holds.
             let content = if record.status == Delta::Deleted {
                 String::new()
             } else {
-                GitUtils::blob_content_from_tree(&repo, &commit_tree, &file_path)?
+                GitUtils::blob_content(&repo, record.new_oid, &file_path)?
             };
 
             file_details.push(CommitFileDetail {
@@ -5931,7 +5949,7 @@ impl GitCommits {
                 change: change_label.to_string(),
                 from_path,
                 content,
-                diff: std::mem::take(&mut per_file_diffs[index]),
+                diff: std::mem::take(&mut per_file_diffs[position]),
             });
         }
 
