@@ -38,6 +38,7 @@
 
 use dashmap::DashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::time::{sleep, Duration};
 
@@ -58,6 +59,9 @@ pub struct MaintenanceScheduler {
     /// Tenants with a maintenance pass currently armed or running. The handle
     /// is `None` only for the instant between arming and task registration.
     pending: Arc<DashMap<String, Option<tokio::task::JoinHandle<()>>>>,
+    /// Raised by `cancel` for a pass building its pack outside the write
+    /// lock, which aborting the task cannot stop once the build runs.
+    aborts: Arc<DashMap<String, Arc<AtomicBool>>>,
 }
 
 impl MaintenanceScheduler {
@@ -65,6 +69,7 @@ impl MaintenanceScheduler {
         Self {
             config,
             pending: Arc::new(DashMap::new()),
+            aborts: Arc::new(DashMap::new()),
         }
     }
 
@@ -92,69 +97,148 @@ impl MaintenanceScheduler {
         let maximum_packs = self.config.maintenance.maximum_packs;
         let pending = self.pending.clone();
         let task_tenant_key = tenant_key.to_string();
+        let abort = Arc::new(AtomicBool::new(false));
+
+        self.aborts.insert(tenant_key.to_string(), abort.clone());
+
+        let aborts = self.aborts.clone();
 
         tracing::debug!(tenant = %task_tenant_key, delay_secs = delay_secs, "maintenance scheduled");
 
         let task = tokio::spawn(async move {
-            // The pack-count trigger is checked inside the task rather than
-            // by the caller, so the directory read never sits on a write
-            // handler's path. A repository at or over the threshold runs its
-            // pass now; a failing pass re-arms on the next write and runs
-            // again at once, which is loud (one error per write) by design.
-            let delay = match maximum_packs {
-                Some(maximum_packs) => {
-                    let count_path = repo_path.clone();
+            loop {
+                // The pack-count trigger is checked inside the task rather than
+                // by the caller, so the directory read never sits on a write
+                // handler's path. A repository at or over the threshold runs its
+                // pass now; a failing pass re-arms on the next write and runs
+                // again at once, which is loud (one error per write) by design.
+                let delay = match maximum_packs {
+                    Some(maximum_packs) => {
+                        let count_path = repo_path.clone();
 
-                    let packs = run_blocking(move || Ok(GitMaintenance::pack_count(&count_path)))
-                        .await
-                        .unwrap_or(0);
+                        let packs =
+                            run_blocking(move || Ok(GitMaintenance::pack_count(&count_path)))
+                                .await
+                                .unwrap_or(0);
 
-                    if packs >= maximum_packs {
+                        if packs >= maximum_packs {
+                            tracing::info!(
+                                tenant = %task_tenant_key,
+                                packs = packs,
+                                maximum_packs = maximum_packs,
+                                "pack count reached maximum, running maintenance now"
+                            );
+
+                            Duration::ZERO
+                        } else {
+                            Duration::from_secs(delay_secs)
+                        }
+                    }
+                    None => Duration::from_secs(delay_secs),
+                };
+
+                sleep(delay).await;
+
+                // A destructive prune runs under the tenant write lock from start
+                // to finish: what it drops is decided from reachability, which
+                // holds only while no write is half-way through. A pack of every
+                // object needs the lock only to list what it will supersede and
+                // to swap it in, so the build in between — the long part, tens of
+                // seconds on a long history — leaves writes free to go on.
+                let outcome = if destructive_prune {
+                    let _lock_guard = repo_lock.lock().await;
+                    let repo_path_for_task = repo_path.clone();
+
+                    let outcome = run_blocking(move || {
+                        GitMaintenance::run(&repo_path_for_task, true, checkout_files)
+                    })
+                    .await;
+
+                    (outcome, Some(_lock_guard))
+                } else {
+                    let repo_path_for_task = repo_path.clone();
+                    let lock_guard = repo_lock.lock().await;
+
+                    let plan = run_blocking(move || {
+                        GitMaintenance::prepare(&repo_path_for_task, checkout_files)
+                    })
+                    .await;
+
+                    drop(lock_guard);
+
+                    match plan {
+                        Ok(Some(mut plan)) => {
+                            let build_abort = abort.clone();
+
+                            let built = run_blocking(move || {
+                                GitMaintenance::build(&mut plan, &build_abort).map(|()| plan)
+                            })
+                            .await;
+
+                            let lock_guard = repo_lock.lock().await;
+
+                            let outcome = match built {
+                                Ok(plan) => {
+                                    run_blocking(move || {
+                                        GitMaintenance::finish(plan, checkout_files)
+                                    })
+                                    .await
+                                }
+                                Err(err) => Err(err),
+                            };
+
+                            (outcome, Some(lock_guard))
+                        }
+                        Ok(None) => (
+                            Ok(crate::git::MaintenanceReport::default()),
+                            Some(repo_lock.lock().await),
+                        ),
+                        Err(err) => (Err(err), Some(repo_lock.lock().await)),
+                    }
+                };
+
+                let (outcome, _lock_guard) = outcome;
+
+                let rerun = matches!(&outcome, Ok(report) if report.written_meanwhile);
+
+                match outcome {
+                    Ok(report) => {
                         tracing::info!(
                             tenant = %task_tenant_key,
-                            packs = packs,
-                            maximum_packs = maximum_packs,
-                            "pack count reached maximum, running maintenance now"
+                            packed_objects = report.packed_objects,
+                            loose_objects_removed = report.loose_objects_removed,
+                            old_packs_removed = report.old_packs_removed,
+                            "maintenance complete"
                         );
-
-                        Duration::ZERO
-                    } else {
-                        Duration::from_secs(delay_secs)
+                    }
+                    Err(err) if abort.load(Ordering::Relaxed) => {
+                        tracing::debug!(tenant = %task_tenant_key, err = %err, "maintenance aborted by cancel");
+                    }
+                    Err(err) => {
+                        tracing::error!(tenant = %task_tenant_key, err = %err, "maintenance failed");
                     }
                 }
-                None => Duration::from_secs(delay_secs),
-            };
 
-            sleep(delay).await;
+                // Writes that landed while the pack was building outside the
+                // lock found this pass armed, so they armed nothing of their
+                // own; going round again leaves none of their objects loose
+                // for longer than the delay, as when they used to wait on the
+                // lock and arm the next pass themselves.
+                if rerun {
+                    tracing::debug!(tenant = %task_tenant_key, "writes landed while repacking, maintenance runs again");
 
-            // Take the tenant write lock so maintenance never runs concurrently
-            // with a write — packing must see a frozen object store.
-            let _lock_guard = repo_lock.lock().await;
-
-            let repo_path_for_task = repo_path.clone();
-
-            match run_blocking(move || {
-                GitMaintenance::run(&repo_path_for_task, destructive_prune, checkout_files)
-            })
-            .await
-            {
-                Ok(report) => {
-                    tracing::info!(
-                        tenant = %task_tenant_key,
-                        packed_objects = report.packed_objects,
-                        loose_objects_removed = report.loose_objects_removed,
-                        old_packs_removed = report.old_packs_removed,
-                        "maintenance complete"
-                    );
+                    continue;
                 }
-                Err(err) => {
-                    tracing::error!(tenant = %task_tenant_key, err = %err, "maintenance failed");
-                }
+
+                // Clear the slot while still holding the write lock, so the
+                // very next write reliably re-arms the timer.
+                pending.remove(&task_tenant_key);
+
+                break;
             }
 
-            // Clear the slot while still holding the write lock, so the very
-            // next write reliably re-arms the timer.
-            pending.remove(&task_tenant_key);
+            // Only this pass's flag: a pass armed after a cancel holds a new one.
+            aborts.remove_if(&task_tenant_key, |_, flag| Arc::ptr_eq(flag, &abort));
         });
 
         // Register the handle so `cancel` can abort the timer. If the tenant
@@ -169,10 +253,16 @@ impl MaintenanceScheduler {
     /// deletion so the timer task does not linger for up to `delay_secs`
     /// (and so a re-created tenant can arm a fresh timer right away).
     ///
-    /// A pass that already started running cannot be holding the repository:
-    /// it runs under the tenant write lock, which the deletion handler holds
-    /// while calling this.
+    /// A pass under the write lock cannot be running: the deletion handler
+    /// holds that lock while calling this. A pass building its pack outside
+    /// the lock is told to stop through its abort flag; its `finish` would
+    /// find the repository gone or replaced and install nothing anyway, and
+    /// its staging directory is removed with its plan.
     pub fn cancel(&self, tenant_key: &str) {
+        if let Some((_, abort)) = self.aborts.remove(tenant_key) {
+            abort.store(true, Ordering::Relaxed);
+        }
+
         if let Some((_, task)) = self.pending.remove(tenant_key) {
             if let Some(task) = task {
                 task.abort();

@@ -1280,6 +1280,7 @@ impl GitLocks {
 /// What a staging directory is for, spelled into its name.
 const STAGING_CREATING: &str = "creating";
 const STAGING_DELETING: &str = "deleting";
+const STAGING_REPACKING: &str = "repacking";
 
 /// Keeps staging names unique within this process. Uniqueness across
 /// processes is not needed: whatever a previous process left behind is
@@ -1346,7 +1347,9 @@ impl GitStaging {
         };
 
         validate::tenant_id(tenant).is_ok()
-            && (purpose == STAGING_CREATING || purpose == STAGING_DELETING)
+            && (purpose == STAGING_CREATING
+                || purpose == STAGING_DELETING
+                || purpose == STAGING_REPACKING)
             && !sequence.is_empty()
             && sequence.bytes().all(|byte| byte.is_ascii_digit())
     }
@@ -1476,6 +1479,62 @@ pub struct MaintenanceReport {
     pub loose_objects_removed: usize,
     /// Superseded packfiles deleted after consolidation.
     pub old_packs_removed: usize,
+    /// Whether a commit landed while the pack was building outside the
+    /// write lock, leaving objects the pass did not consolidate.
+    pub written_meanwhile: bool,
+}
+
+/// What a maintenance pass listed under the write lock, carried across the
+/// pack build that runs without it ([`GitMaintenance::prepare`], `build`,
+/// `finish`).
+///
+/// Only a non-destructive pass is split this way. A pack of *every* object
+/// is safe to build beside concurrent writes, because what is deleted
+/// afterwards is exactly what was listed before the build began. A
+/// destructive prune decides what to drop from reachability, which only holds
+/// while no write can be half-way through, so it runs under the lock from
+/// start to finish ([`GitMaintenance::run`]).
+pub struct RepackPlan {
+    repo_path: PathBuf,
+    /// The `.git` directory's device and inode when the listing was made.
+    identity: Option<(u64, u64)>,
+    /// Where the pack is built: a staging sibling of the repository
+    /// (`.<tenant>.repacking-<sequence>`), swept at boot if a pass dies.
+    staging: PathBuf,
+    /// HEAD when the listing was made, to tell whether a write landed since.
+    head: Option<Oid>,
+    loose_objects: Vec<(Oid, PathBuf)>,
+    packs_before: HashSet<PathBuf>,
+    packed_objects: usize,
+}
+
+/// A plan dropped without being finished — its pass failed, or its task was
+/// aborted by a tenant deletion while the build ran — takes its staging
+/// directory with it. `finish` leaves it empty, so this is a no-op there.
+impl Drop for RepackPlan {
+    fn drop(&mut self) {
+        GitStaging::discard(&self.staging);
+    }
+}
+
+impl RepackPlan {
+    fn identity(repo_path: &Path) -> Option<(u64, u64)> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+
+            std::fs::metadata(repo_path.join(".git"))
+                .ok()
+                .map(|metadata| (metadata.dev(), metadata.ino()))
+        }
+
+        #[cfg(not(unix))]
+        {
+            let _ = repo_path;
+
+            None
+        }
+    }
 }
 
 /// The maintenance pass itself (the *when* lives in `maintenance.rs`; this
@@ -1568,11 +1627,166 @@ impl GitMaintenance {
             )?
         };
 
-        // Refresh the on-disk index to HEAD, so `git status` compares the
-        // files on disk against the commit they came from. A node keeping no
-        // files has nothing to compare, so it keeps no index either. Clean a
-        // stale index.lock first — this is the only code path left that writes
-        // the index.
+        Self::refresh_index(repo_path, &repo, checkout_files)?;
+
+        Ok(report)
+    }
+
+    /// Phase one of a pass that repacks without holding the write lock for
+    /// the build (see [`RepackPlan`]): expires reflogs and lists what a
+    /// consolidated pack will supersede. Must be called under the tenant
+    /// write lock, which is what makes the listing a complete picture of the
+    /// store at one point. `None` when there is nothing to repack — the index
+    /// is then refreshed here, as [`Self::run`] would.
+    pub fn prepare(repo_path: &Path, checkout_files: bool) -> Result<Option<RepackPlan>, AppError> {
+        if !repo_path.join(".git").exists() {
+            tracing::debug!(path = %repo_path.display(), "repository gone, skipping maintenance");
+
+            return Ok(None);
+        }
+
+        let repo = Repository::open(repo_path)?;
+
+        Self::expire_reflogs(&repo);
+
+        let loose_objects = Self::enumerate_loose_objects(repo_path)?;
+        let packs_before = Self::enumerate_pack_stems(repo_path)?;
+
+        tracing::debug!(
+            path = %repo_path.display(),
+            loose_objects = loose_objects.len(),
+            packs = packs_before.len(),
+            "preparing repository maintenance"
+        );
+
+        if loose_objects.is_empty() && packs_before.len() <= 1 {
+            Self::refresh_index(repo_path, &repo, checkout_files)?;
+
+            return Ok(None);
+        }
+
+        let staging = GitStaging::sibling(repo_path, STAGING_REPACKING)?;
+
+        std::fs::create_dir(&staging)?;
+
+        Ok(Some(RepackPlan {
+            repo_path: repo_path.to_path_buf(),
+            identity: RepackPlan::identity(repo_path),
+            staging,
+            head: repo.head().ok().and_then(|head| head.target()),
+            loose_objects,
+            packs_before,
+            packed_objects: 0,
+        }))
+    }
+
+    /// Phase two: builds a pack of every object in the store with no lock
+    /// held — writes go on meanwhile — into the plan's staging directory, a
+    /// sibling of the repository rather than a part of it. Every object
+    /// `plan` lists is in it, since objects are only ever removed by
+    /// maintenance, so what phase three deletes is safe to delete; anything
+    /// written meanwhile is either in the pack too or left where it is, since
+    /// it is not listed. `abort` is raised by a tenant deletion, so a build
+    /// stops rather than finishing a pack nobody will install.
+    pub fn build(
+        plan: &mut RepackPlan,
+        abort: &std::sync::atomic::AtomicBool,
+    ) -> Result<(), AppError> {
+        let repo = Repository::open(&plan.repo_path)?;
+
+        plan.packed_objects = Self::build_pack(&repo, false, Some(abort), Some(&plan.staging))?;
+
+        Ok(())
+    }
+
+    /// Phase three, under the tenant write lock again: moves the new pack
+    /// into the store, deletes what `plan` listed, now held by the new pack,
+    /// and refreshes the index.
+    ///
+    /// Nothing is installed or deleted unless `.git` is still the directory
+    /// `plan` was made from: a tenant deleted — and perhaps created again —
+    /// while the pack was building is a different store, which must neither
+    /// receive the old tenant's objects nor lose a loose object its own
+    /// history needs at a path the plan listed.
+    pub fn finish(plan: RepackPlan, checkout_files: bool) -> Result<MaintenanceReport, AppError> {
+        let mut report = MaintenanceReport {
+            packed_objects: plan.packed_objects,
+            ..Default::default()
+        };
+
+        let installed = if plan.repo_path.join(".git").exists()
+            && RepackPlan::identity(&plan.repo_path) == plan.identity
+        {
+            Self::install_pack(&plan.staging, &plan.repo_path)
+        } else {
+            tracing::debug!(path = %plan.repo_path.display(), "repository replaced while repacking, installing nothing");
+
+            Ok(false)
+        };
+
+        if !installed? {
+            report.packed_objects = 0;
+
+            return Ok(report);
+        }
+
+        Self::remove_superseded(
+            &plan.repo_path,
+            &plan.loose_objects,
+            &plan.packs_before,
+            &mut report,
+        )?;
+
+        let repo = Repository::open(&plan.repo_path)?;
+
+        report.written_meanwhile = repo.head().ok().and_then(|head| head.target()) != plan.head;
+
+        Self::refresh_index(&plan.repo_path, &repo, checkout_files)?;
+
+        Ok(report)
+    }
+
+    /// Moves the pack built in `staging` into the store's pack directory: the
+    /// `.pack` first, then its `.idx`, since libgit2 finds a pack by its
+    /// index. Both are renames within one filesystem — the staging directory
+    /// is the repository's sibling — so a reader sees the pack whole or not
+    /// at all. `false` when `staging` holds no pack.
+    fn install_pack(staging: &Path, repo_path: &Path) -> Result<bool, AppError> {
+        let pack_dir = repo_path.join(".git").join("objects").join("pack");
+
+        let Some(stem) = std::fs::read_dir(staging)?
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| path.extension().is_some_and(|extension| extension == "idx"))
+            .map(|path| path.with_extension(""))
+        else {
+            return Ok(false);
+        };
+
+        let Some(name) = stem.file_name() else {
+            return Ok(false);
+        };
+
+        std::fs::create_dir_all(&pack_dir)?;
+
+        let target = pack_dir.join(name);
+
+        std::fs::rename(stem.with_extension("pack"), target.with_extension("pack"))?;
+        std::fs::rename(stem.with_extension("idx"), target.with_extension("idx"))?;
+
+        Ok(true)
+    }
+
+    /// Resets the on-disk index to HEAD, so `git status` compares the files
+    /// on disk against the commit they came from. A node keeping no files has
+    /// nothing to compare, so it keeps no index either. Cleans a stale
+    /// index.lock first — this is the only code path left that writes the
+    /// index.
+    fn refresh_index(
+        repo_path: &Path,
+        repo: &Repository,
+        checkout_files: bool,
+    ) -> Result<(), AppError> {
         if checkout_files {
             GitLocks::cleanup_stale_index_lock(repo_path)?;
 
@@ -1583,7 +1797,7 @@ impl GitMaintenance {
             index.write()?;
         }
 
-        Ok(report)
+        Ok(())
     }
 
     /// Writes one consolidated packfile — holding either every object or
@@ -1601,8 +1815,37 @@ impl GitMaintenance {
         loose_objects: &[(Oid, PathBuf)],
         packs_before: &HashSet<PathBuf>,
     ) -> Result<MaintenanceReport, AppError> {
+        let packed_objects = Self::build_pack(repo, destructive_prune, None, None)?;
+
+        let mut report = MaintenanceReport {
+            packed_objects,
+            ..Default::default()
+        };
+
+        Self::remove_superseded(repo_path, loose_objects, packs_before, &mut report)?;
+
+        Ok(report)
+    }
+
+    /// Writes one consolidated packfile into the repository's object store
+    /// and returns how many objects it holds. Every object in the store goes
+    /// in, or only the reachable ones with `destructive_prune`. `abort`, when
+    /// given and raised, stops the build at its next progress step or chunk
+    /// with an error, leaving no pack behind (an uncommitted pack writer
+    /// discards its temporary file).
+    fn build_pack(
+        repo: &Repository,
+        destructive_prune: bool,
+        abort: Option<&std::sync::atomic::AtomicBool>,
+        into: Option<&Path>,
+    ) -> Result<usize, AppError> {
+        let aborted =
+            || abort.is_some_and(|abort| abort.load(std::sync::atomic::Ordering::Relaxed));
+
         let odb = repo.odb()?;
         let mut pack_builder = repo.packbuilder()?;
+
+        pack_builder.set_progress_callback(move |_stage, _current, _total| !aborted())?;
 
         if destructive_prune {
             Self::insert_reachable_objects(repo, &mut pack_builder)?;
@@ -1613,6 +1856,20 @@ impl GitMaintenance {
             odb.foreach(|oid| pack_builder.insert_object(*oid, None).is_ok())?;
         }
 
+        // Written into a directory of the caller's when one is given, for it
+        // to move into the store itself.
+        if let Some(into) = into {
+            pack_builder.write(into, 0o644)?;
+
+            if aborted() {
+                return Err(AppError::TaskFailed(
+                    "maintenance pack build aborted".to_string(),
+                ));
+            }
+
+            return Ok(pack_builder.object_count());
+        }
+
         // Stream the pack straight into the ODB — this writes both the
         // .pack and its .idx under .git/objects/pack.
         let mut pack_writer = odb.packwriter()?;
@@ -1620,16 +1877,28 @@ impl GitMaintenance {
         pack_builder.foreach(|chunk| {
             use std::io::Write;
 
-            pack_writer.write_all(chunk).is_ok()
+            !aborted() && pack_writer.write_all(chunk).is_ok()
         })?;
+
+        if aborted() {
+            return Err(AppError::TaskFailed(
+                "maintenance pack build aborted".to_string(),
+            ));
+        }
 
         pack_writer.commit()?;
 
-        let mut report = MaintenanceReport {
-            packed_objects: pack_builder.object_count(),
-            ..Default::default()
-        };
+        Ok(pack_builder.object_count())
+    }
 
+    /// Deletes the loose objects and packfiles a consolidated pack now holds
+    /// — exactly the ones listed, which were enumerated before it was built.
+    fn remove_superseded(
+        repo_path: &Path,
+        loose_objects: &[(Oid, PathBuf)],
+        packs_before: &HashSet<PathBuf>,
+        report: &mut MaintenanceReport,
+    ) -> Result<(), AppError> {
         // From here on the new pack is durable; deletions are best-effort
         // (a leftover file is redundant data, not corruption).
         for (_, loose_path) in loose_objects {
@@ -1674,7 +1943,7 @@ impl GitMaintenance {
             }
         }
 
-        Ok(report)
+        Ok(())
     }
 
     /// Feeds the packbuilder with the complete reachable object set: every
