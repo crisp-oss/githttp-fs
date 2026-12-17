@@ -4224,9 +4224,17 @@ impl GitOrder {
         let head_tree = parent_commit.tree()?;
 
         // The repository root is always there; any other directory must be.
-        if !directory.is_empty() {
+        // Resolved once, so each entry is then looked up among its siblings
+        // rather than from the root: a path lookup re-reads every directory
+        // on the way, and a directory too large for libgit2's object cache is
+        // parsed again on each one — 160 s for an order of 30 000 entries.
+        let directory_tree = if directory.is_empty() {
+            head_tree.clone()
+        } else {
             match head_tree.get_path(Path::new(directory)) {
-                Ok(entry) if entry.kind() == Some(git2::ObjectType::Tree) => {}
+                Ok(entry) if entry.kind() == Some(git2::ObjectType::Tree) => {
+                    repo.find_tree(entry.id())?
+                }
                 _ => {
                     tracing::debug!(tenant_id = %tenant_id, directory = %display_directory, "directory not found for order write");
 
@@ -4235,26 +4243,19 @@ impl GitOrder {
                     });
                 }
             }
-        }
+        };
 
         let mut canonical: Vec<String> = Vec::with_capacity(order_entries.len());
 
         for entry in order_entries {
             let name = order::entry_name(entry);
 
-            let entry_path = if directory.is_empty() {
-                name.to_string()
-            } else {
-                format!("{}/{}", directory, name)
-            };
-
-            match head_tree.get_path(Path::new(&entry_path)) {
-                Ok(tree_entry) if tree_entry.kind() == Some(git2::ObjectType::Blob) => {
-                    canonical.push(name.to_string())
-                }
-                Ok(tree_entry) if tree_entry.kind() == Some(git2::ObjectType::Tree) => {
-                    canonical.push(order::directory_entry(name))
-                }
+            match directory_tree
+                .get_name(name)
+                .map(|tree_entry| tree_entry.kind())
+            {
+                Some(Some(git2::ObjectType::Blob)) => canonical.push(name.to_string()),
+                Some(Some(git2::ObjectType::Tree)) => canonical.push(order::directory_entry(name)),
                 _ => {
                     tracing::debug!(tenant_id = %tenant_id, directory = %display_directory, entry = %name, "order write rejected: entry does not exist");
 
