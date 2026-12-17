@@ -184,6 +184,137 @@ async fn a_pass_on_a_deleted_tenant_is_a_no_op() {
 // --- Scheduling ----------------------------------------------------------
 
 /// Waits until a repository is consolidated: no loose objects, one pack.
+
+/// The staging siblings a pass leaves in the collection directory.
+fn repack_staging(repo_path: &std::path::Path) -> Vec<String> {
+    std::fs::read_dir(repo_path.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| name.contains(".repacking-"))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_write_landing_while_the_pack_builds_loses_nothing() {
+    // A non-destructive pass builds its pack outside the write lock, so a
+    // write can commit between the listing and the swap. What it wrote was
+    // not listed, so it is left where it is, and history stays whole.
+    let server = TestServer::start().await;
+
+    server.write_file(TENANT, "before.md", "before").await;
+
+    let repo_path = server.repo_path("docs", "acme");
+
+    let mut plan = GitMaintenance::prepare(&repo_path, true)
+        .expect("prepare failed")
+        .expect("nothing to repack");
+
+    let during = server.write_file(TENANT, "during.md", "during").await;
+    let during_sha = during;
+
+    GitMaintenance::build(&mut plan, &std::sync::atomic::AtomicBool::new(false))
+        .expect("build failed");
+
+    let report = GitMaintenance::finish(plan, true).expect("finish failed");
+
+    assert!(report.packed_objects > 0);
+    assert!(repack_staging(&repo_path).is_empty(), "staging left behind");
+
+    // The write's objects were not consolidated, which is what sends the
+    // scheduler round for another pass.
+    assert!(report.written_meanwhile);
+
+    let repo = Repository::open(&repo_path).unwrap();
+    let head = repo.head().unwrap().peel_to_commit().unwrap();
+
+    assert_eq!(head.id().to_string(), during_sha);
+
+    for name in ["before.md", "during.md"] {
+        let entry = head
+            .tree()
+            .unwrap()
+            .get_path(std::path::Path::new(name))
+            .unwrap();
+
+        assert!(
+            repo.find_blob(entry.id()).is_ok(),
+            "{} lost its content",
+            name
+        );
+    }
+
+    server
+        .get(&format!("{}/files/before.md", TENANT))
+        .await
+        .expect_status(reqwest::StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_pack_built_for_a_deleted_tenant_is_never_installed_in_its_successor() {
+    // A tenant deleted and created again while its old pack was building
+    // is another store: the old pack must not move in, and nothing the plan
+    // listed may be deleted from it.
+    let server = TestServer::start().await;
+
+    server.write_file(TENANT, "old.md", "old tenant").await;
+
+    let repo_path = server.repo_path("docs", "acme");
+
+    let mut plan = GitMaintenance::prepare(&repo_path, true)
+        .expect("prepare failed")
+        .expect("nothing to repack");
+
+    GitMaintenance::build(&mut plan, &std::sync::atomic::AtomicBool::new(false))
+        .expect("build failed");
+
+    server
+        .request(reqwest::Method::DELETE, TENANT, None, true)
+        .await
+        .expect_status(reqwest::StatusCode::OK);
+
+    server.write_file(TENANT, "new.md", "new tenant").await;
+
+    let packs_before = GitMaintenance::pack_count(&repo_path);
+    let report = GitMaintenance::finish(plan, true).expect("finish failed");
+
+    assert_eq!(report.packed_objects, 0);
+    assert_eq!(report.loose_objects_removed, 0);
+    assert_eq!(GitMaintenance::pack_count(&repo_path), packs_before);
+    assert!(repack_staging(&repo_path).is_empty(), "staging left behind");
+
+    server
+        .get(&format!("{}/files/new.md", TENANT))
+        .await
+        .expect_status(reqwest::StatusCode::OK);
+    server
+        .get(&format!("{}/files/old.md", TENANT))
+        .await
+        .expect_status(reqwest::StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn an_aborted_build_installs_nothing_and_leaves_no_staging() {
+    let server = TestServer::start().await;
+
+    server.write_file(TENANT, "a.md", "a").await;
+
+    let repo_path = server.repo_path("docs", "acme");
+
+    let mut plan = GitMaintenance::prepare(&repo_path, true)
+        .expect("prepare failed")
+        .expect("nothing to repack");
+
+    let aborted = GitMaintenance::build(&mut plan, &std::sync::atomic::AtomicBool::new(true));
+
+    assert!(aborted.is_err());
+
+    drop(plan);
+
+    assert!(repack_staging(&repo_path).is_empty(), "staging left behind");
+    assert_eq!(GitMaintenance::pack_count(&repo_path), 0);
+}
+
 async fn wait_for_consolidation(repo_path: &std::path::Path) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
 
