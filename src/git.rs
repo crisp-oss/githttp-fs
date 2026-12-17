@@ -204,6 +204,70 @@ enum FileTouch {
     Introduced { renamed_from: Option<String> },
 }
 
+/// Where a path leads in one tree: the id of every tree on the way down,
+/// root first, and the entry at the end (its id and file mode), `None` when
+/// the path is absent.
+///
+/// Resolving it against a neighbouring commit's trail stops at the first
+/// directory whose id the two share: equal ids are identical sub-trees, so the
+/// rest of the way is the neighbour's, known without reading anything. Walking
+/// history, consecutive commits share all but the directories one write
+/// touched, so most steps read the root tree alone — which matters beyond the
+/// step's own cost, since every object read takes libgit2's process-wide pack
+/// window lock, and concurrent walks of one tenant also contend on that
+/// packfile's own.
+#[derive(Clone)]
+struct PathTrail {
+    trees: Vec<Oid>,
+    entry: Option<(Oid, i32)>,
+}
+
+impl PathTrail {
+    fn resolve(
+        repo: &Repository,
+        root: Oid,
+        path: &str,
+        known: Option<&PathTrail>,
+    ) -> Result<Self, AppError> {
+        let components: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+        let mut trees = vec![root];
+
+        for (depth, component) in components.iter().enumerate() {
+            if let Some(known) = known {
+                if known.trees.get(depth) == Some(&trees[depth]) {
+                    trees.extend_from_slice(&known.trees[depth + 1..]);
+
+                    return Ok(Self {
+                        trees,
+                        entry: known.entry,
+                    });
+                }
+            }
+
+            let tree = repo.find_tree(trees[depth])?;
+
+            let Some(entry) = tree.get_name(component) else {
+                return Ok(Self { trees, entry: None });
+            };
+
+            if depth + 1 == components.len() {
+                return Ok(Self {
+                    trees,
+                    entry: Some((entry.id(), entry.filemode())),
+                });
+            }
+
+            if entry.kind() != Some(git2::ObjectType::Tree) {
+                return Ok(Self { trees, entry: None });
+            }
+
+            trees.push(entry.id());
+        }
+
+        Ok(Self { trees, entry: None })
+    }
+}
+
 /// What a path resolves to in HEAD's tree. Answered from tree objects alone
 /// — a tree entry already carries its kind, so no blob is opened and the
 /// working tree is never consulted (HEAD is authoritative everywhere in this
@@ -5330,10 +5394,13 @@ impl GitCommits {
     /// Pagination is applied after matching: we collect up to
     /// `(page-1)*per_page + per_page + 1` matching commits, then slice.
     ///
-    /// How the walk stays cheap is [`Self::file_touch`]'s concern: it
-    /// classifies each commit, and in the rename case `current_path` is
-    /// rewritten so the walk keeps following the file under its previous
-    /// name.
+    /// The walk stays cheap by comparing tree ids rather than content: a
+    /// commit is untouched when the path leads to the same entry in it and in
+    /// its parent, which [`PathTrail`] answers without opening a directory the
+    /// two share. Only a commit that *introduced* the path pays for a
+    /// rename-detecting diff, to tell "created here" from "moved here from an
+    /// older path"; in the rename case `current_path` is rewritten so the walk
+    /// keeps following the file under its previous name.
     fn list_commits_by_file(
         repo_path: &Path,
         tenant_id: &str,
@@ -5353,8 +5420,6 @@ impl GitCommits {
 
         let repo = GitUtils::open_tenant_repo(repo_path, tenant_id)?;
 
-        let revwalk = GitUtils::history_walk(&repo)?;
-
         let skip_count = page.saturating_sub(1).saturating_mul(per_page);
         // Collect one extra beyond what we need so we can detect has_more.
         let need = skip_count + per_page + 1;
@@ -5363,7 +5428,16 @@ impl GitCommits {
         let mut current_path = file_path.to_string();
         let mut matching: Vec<CommitSummary> = Vec::new();
 
-        for oid_result in revwalk {
+        // Walked by hand along first parents — the same commits, in the same
+        // order, as `GitUtils::history_walk` — because each step hands its
+        // parent's lookup of the path on to the next step, where that parent
+        // is the commit: every commit's trees are resolved once rather than
+        // twice, and only down to the first directory it shares with its
+        // neighbour.
+        let mut commit = repo.head()?.peel_to_commit()?;
+        let mut carried: Option<PathTrail> = None;
+
+        loop {
             if matching.len() >= need {
                 break;
             }
@@ -5372,43 +5446,89 @@ impl GitCommits {
             // walk run to the root of history whatever page is asked for.
             budget::check()?;
 
-            let oid = match oid_result {
-                Ok(id) => id,
-                Err(_) => continue,
+            let trail = match carried.take() {
+                Some(trail) => trail,
+                None => PathTrail::resolve(&repo, commit.tree_id(), &current_path, None)?,
             };
 
-            let commit = match repo.find_commit(oid) {
-                Ok(c) => c,
-                Err(_) => continue,
+            let parent = if commit.parent_count() > 0 {
+                Some(commit.parent(0)?)
+            } else {
+                None
             };
 
-            let Some(touch) = Self::file_touch(&repo, &commit, &current_path) else {
-                continue;
+            let mut parent_trail = None;
+
+            let touch = match &parent {
+                // The root commit created every file it holds.
+                None => trail
+                    .entry
+                    .is_some()
+                    .then_some(FileTouch::Introduced { renamed_from: None }),
+                Some(parent) => {
+                    let resolved =
+                        PathTrail::resolve(&repo, parent.tree_id(), &current_path, Some(&trail))?;
+
+                    let touch = match (trail.entry, resolved.entry) {
+                        // Untouched by this commit — the overwhelmingly common case.
+                        (Some(in_commit), Some(in_parent)) if in_commit == in_parent => None,
+                        // Modified, or deleted (the file was re-created later).
+                        (Some(_), Some(_)) | (None, Some(_)) => Some(FileTouch::Changed),
+                        // Not present under this name on either side.
+                        (None, None) => None,
+                        // Introduced by this commit — either created, or renamed
+                        // from an older path that must be followed backward. Only
+                        // this case pays for a rename-detecting diff.
+                        (Some(_), None) => Some(FileTouch::Introduced {
+                            renamed_from: Self::rename_source(
+                                &repo,
+                                &parent.tree()?,
+                                &commit.tree()?,
+                                &current_path,
+                            ),
+                        }),
+                    };
+
+                    parent_trail = Some(resolved);
+
+                    touch
+                }
             };
 
-            tracing::trace!(
-                tenant_id = %tenant_id,
-                sha = %commit.id(),
-                path = %current_path,
-                "commit matched file path filter"
-            );
+            if let Some(touch) = touch {
+                tracing::trace!(
+                    tenant_id = %tenant_id,
+                    sha = %commit.id(),
+                    path = %current_path,
+                    "commit matched file path filter"
+                );
 
-            matching.push(CommitSummary {
-                sha: commit.id().to_string(),
-                message: commit.message().unwrap_or("").to_string(),
-                author: CommitAuthor {
-                    name: commit.author().name().unwrap_or("").to_string(),
-                    email: commit.author().email().unwrap_or("").to_string(),
-                },
-                committed_at: GitUtils::timestamp_from_git_time(commit.time()),
-                statistics: None,
-            });
+                matching.push(CommitSummary {
+                    sha: commit.id().to_string(),
+                    message: commit.message().unwrap_or("").to_string(),
+                    author: CommitAuthor {
+                        name: commit.author().name().unwrap_or("").to_string(),
+                        email: commit.author().email().unwrap_or("").to_string(),
+                    },
+                    committed_at: GitUtils::timestamp_from_git_time(commit.time()),
+                    statistics: None,
+                });
 
-            if let FileTouch::Introduced {
-                renamed_from: Some(old_name),
-            } = touch
-            {
-                current_path = old_name;
+                if let FileTouch::Introduced {
+                    renamed_from: Some(old_name),
+                } = touch
+                {
+                    // The parent's trail was resolved under the new name.
+                    current_path = old_name;
+                    parent_trail = None;
+                }
+            }
+
+            carried = parent_trail;
+
+            match parent {
+                Some(parent) => commit = parent,
+                None => break,
             }
         }
 
@@ -5443,63 +5563,6 @@ impl GitCommits {
         );
 
         Ok((commits, has_more))
-    }
-
-    /// Decides whether `commit` touched the file known as `current_path` at
-    /// this point of a backward walk, and how. `None` means untouched — or a
-    /// commit whose trees cannot be read, which a history walk skips.
-    ///
-    /// Two O(path depth) tree lookups answer the overwhelmingly common
-    /// "untouched" case without loading any content. Only a commit that
-    /// *introduced* the path (present in the commit, absent in its parent)
-    /// pays for a rename-detecting diff, to tell "created here" from "moved
-    /// here from an older path". The root commit has no parent: a file
-    /// present in it was created by it.
-    fn file_touch(
-        repo: &Repository,
-        commit: &git2::Commit<'_>,
-        current_path: &str,
-    ) -> Option<FileTouch> {
-        let commit_tree = commit.tree().ok()?;
-
-        if commit.parent_count() == 0 {
-            let exists = commit_tree.get_path(Path::new(current_path)).is_ok();
-
-            tracing::trace!(
-                sha = %commit.id(),
-                path = %current_path,
-                exists = exists,
-                "checking root commit for file"
-            );
-
-            return exists.then_some(FileTouch::Introduced { renamed_from: None });
-        }
-
-        let parent_tree = commit.parent(0).and_then(|parent| parent.tree()).ok()?;
-
-        let commit_entry = commit_tree.get_path(Path::new(current_path)).ok();
-        let parent_entry = parent_tree.get_path(Path::new(current_path)).ok();
-
-        match (commit_entry, parent_entry) {
-            // Untouched by this commit — the overwhelmingly common case.
-            (Some(in_commit), Some(in_parent))
-                if in_commit.id() == in_parent.id()
-                    && in_commit.filemode() == in_parent.filemode() =>
-            {
-                None
-            }
-            // Modified in this commit.
-            (Some(_), Some(_)) => Some(FileTouch::Changed),
-            // Deleted by this commit (the file was re-created later).
-            (None, Some(_)) => Some(FileTouch::Changed),
-            // Not present under this name on either side.
-            (None, None) => None,
-            // Introduced by this commit — either created, or renamed from an
-            // older path that must be followed backward.
-            (Some(_), None) => Some(FileTouch::Introduced {
-                renamed_from: Self::rename_source(repo, &parent_tree, &commit_tree, current_path),
-            }),
-        }
     }
 
     /// Runs a rename-detecting diff of a single commit and returns the prior
