@@ -7,6 +7,7 @@
 //! Small cross-cutting helpers with no better home.
 
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use crate::error::AppError;
 
@@ -48,16 +49,36 @@ where
 /// Only `Git` and `Io` failures are reinterpreted, and only when the
 /// repository is gone once the read has returned: every other error means
 /// what it says whatever happened to the tenant meanwhile.
+///
+/// `budget` is `limits.read_maximum_ms` (see [`crate::budget`]). It starts
+/// counting here, before the closure is queued on the blocking pool, so time
+/// spent waiting for a thread counts too: the budget bounds how long the
+/// caller waits, and a saturated pool sheds reads rather than queueing them
+/// behind each other.
 pub async fn run_tenant_read<F, T>(
     repo_path: &Path,
     tenant_id: &str,
+    budget: Option<Duration>,
     blocking_fn: F,
 ) -> Result<T, AppError>
 where
     F: FnOnce() -> Result<T, AppError> + Send + 'static,
     T: Send + 'static,
 {
-    match run_blocking(blocking_fn).await {
+    let deadline = budget.map(|budget| (Instant::now() + budget, budget));
+
+    let outcome = run_blocking(move || {
+        crate::budget::within(deadline, || {
+            // A read that waited out its whole budget in the queue does not
+            // start at all.
+            crate::budget::check()?;
+
+            blocking_fn()
+        })
+    })
+    .await;
+
+    match outcome {
         Err(AppError::Git(_) | AppError::Io(_)) if !repo_path.join(".git").exists() => {
             Err(AppError::TenantNotFound {
                 tenant_id: tenant_id.to_string(),

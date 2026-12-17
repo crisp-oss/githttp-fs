@@ -652,3 +652,89 @@ async fn a_revert_of_a_rename_is_also_a_rename() {
     assert_eq!(events[2]["from"]["path"], "new.md");
     assert_eq!(events[2]["to"]["path"], "old.md");
 }
+
+// --- The read budget -------------------------------------------------------
+
+/// A tenant with a history long enough that walking all of it takes real
+/// time, all of it in commits that never touch `missing.md`.
+async fn seed_long_history(server: &TestServer) {
+    use crate::tests::fixture::{at, commit_files_at};
+
+    server.write_file(TENANT, "seed.md", "seed").await;
+
+    let repo = server.repo_path("docs", "acme");
+    let when = at("2020-01-01T00:00:00Z");
+
+    for index in 0..500 {
+        let path = format!("file-{:04}.md", index);
+
+        commit_files_at(&repo, when, "add one", &[(path.as_str(), b"x")]);
+    }
+}
+
+#[tokio::test]
+async fn a_read_that_spends_its_budget_answers_504() {
+    // `limits.read_maximum_ms` stops a read at its next unit of work and
+    // answers `504`, rather than letting one query hold a core for as long
+    // as history is long. A file no commit ever touched makes the walk run
+    // to the root of history.
+    let server = TestServer::builder().read_maximum_ms(1).start().await;
+
+    seed_long_history(&server).await;
+
+    let response = server
+        .get(&format!("{}/commits?file_path=missing.md", TENANT))
+        .await;
+
+    response.expect_status(StatusCode::GATEWAY_TIMEOUT);
+
+    assert!(response.json()["error"]
+        .as_str()
+        .unwrap()
+        .contains("execution budget"));
+}
+
+#[tokio::test]
+async fn a_read_answers_in_full_under_the_default_budget() {
+    // The same walk under the shipped ten-second budget: nothing this size
+    // comes close to it.
+    let server = TestServer::start().await;
+
+    seed_long_history(&server).await;
+
+    let response = server
+        .get(&format!("{}/commits?file_path=missing.md", TENANT))
+        .await;
+
+    response.expect_status(StatusCode::OK);
+
+    let body = response.json();
+
+    assert_eq!(body["commits"].as_array().unwrap().len(), 0);
+    assert_eq!(body["has_more"], false);
+}
+
+#[tokio::test]
+async fn a_deep_commit_page_is_the_same_commits_walked_page_by_page() {
+    // History is walked newest-first along its one chain of parents; a page
+    // is a window of that walk wherever it falls.
+    let server = TestServer::start().await;
+
+    seed_long_history(&server).await;
+
+    let all = server
+        .get(&format!("{}/commits?per_page=500", TENANT))
+        .await
+        .json();
+    let all = all["commits"].as_array().unwrap().clone();
+
+    let page = server
+        .get(&format!("{}/commits?page=3&per_page=100", TENANT))
+        .await
+        .json();
+    let page = page["commits"].as_array().unwrap();
+
+    assert_eq!(page.len(), 100);
+    assert_eq!(page[..], all[200..300]);
+    assert_eq!(all[0]["message"], "add one");
+}

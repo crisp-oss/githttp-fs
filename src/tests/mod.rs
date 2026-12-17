@@ -23,6 +23,7 @@
 pub mod harness;
 
 mod auth;
+mod budget;
 mod commits;
 mod config;
 mod dates;

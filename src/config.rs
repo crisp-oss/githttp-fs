@@ -218,6 +218,14 @@ pub struct LimitsConfig {
     /// spent minutes on a query now answers. `0` turns the timer off and
     /// restores the unbounded walk.
     pub date_filter_maximum_ms: u64,
+    /// Execution budget of one tenant read (every `GET` on a tenant, and the
+    /// batch file read), in milliseconds, counted from when the request
+    /// reaches the git layer. A read that spends it stops at its next unit
+    /// of work — a commit of a history walk, a file of a commit diff — and
+    /// answers `504`. Defaults to ten seconds; `0` turns it off. Writes are
+    /// never cut short: they hold the tenant lock and are bounded by what
+    /// the request changes.
+    pub read_maximum_ms: u64,
 }
 
 impl Default for LimitsConfig {
@@ -226,11 +234,20 @@ impl Default for LimitsConfig {
             allowed_extensions: None,
             batch_read_maximum_files: 100,
             date_filter_maximum_ms: 10_000,
+            read_maximum_ms: 10_000,
         }
     }
 }
 
 impl LimitsConfig {
+    /// `read_maximum_ms` as a duration, `None` when turned off.
+    pub fn read_budget(&self) -> Option<std::time::Duration> {
+        match self.read_maximum_ms {
+            0 => None,
+            maximum => Some(std::time::Duration::from_millis(maximum)),
+        }
+    }
+
     fn collect_errors(&self, errors: &mut Vec<String>) {
         if self.batch_read_maximum_files < 1 {
             errors.push("limits.batch_read_maximum_files must be at least 1".to_string());

@@ -92,16 +92,21 @@ pub async fn list_commits(
 
     let tenant_id_for_task = tenant_id.clone();
 
-    let (commits, has_more) = run_tenant_read(&repo_path.clone(), &tenant_id, move || {
-        git::GitCommits::list_commits(
-            &repo_path,
-            &tenant_id_for_task,
-            page,
-            per_page,
-            file_path.as_deref(),
-            include_statistics,
-        )
-    })
+    let (commits, has_more) = run_tenant_read(
+        &repo_path.clone(),
+        &tenant_id,
+        state.config.limits.read_budget(),
+        move || {
+            git::GitCommits::list_commits(
+                &repo_path,
+                &tenant_id_for_task,
+                page,
+                per_page,
+                file_path.as_deref(),
+                include_statistics,
+            )
+        },
+    )
     .await?;
 
     tracing::debug!(tenant_id = %tenant_id, page = page, returned = commits.len(), has_more = has_more, "list commits response ready");
@@ -136,9 +141,12 @@ pub async fn get_commit(
 
     let tenant_id_for_task = tenant_id.clone();
 
-    let commit_detail = run_tenant_read(&repo_path.clone(), &tenant_id, move || {
-        git::GitCommits::get_commit(&repo_path, &tenant_id_for_task, &sha)
-    })
+    let commit_detail = run_tenant_read(
+        &repo_path.clone(),
+        &tenant_id,
+        state.config.limits.read_budget(),
+        move || git::GitCommits::get_commit(&repo_path, &tenant_id_for_task, &sha),
+    )
     .await?;
 
     tracing::debug!(

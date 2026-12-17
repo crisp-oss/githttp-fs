@@ -137,6 +137,7 @@ pub struct TestServerBuilder {
     allowed_extensions: Option<Vec<&'static str>>,
     batch_read_maximum_files: Option<usize>,
     date_filter_maximum_ms: Option<u64>,
+    read_maximum_ms: Option<u64>,
     replica: bool,
     replication_role: Option<&'static str>,
     master_url: Option<String>,
@@ -168,6 +169,7 @@ impl TestServerBuilder {
             allowed_extensions: None,
             batch_read_maximum_files: None,
             date_filter_maximum_ms: None,
+            read_maximum_ms: None,
             replica: false,
             replication_role: None,
             master_url: None,
@@ -309,6 +311,14 @@ impl TestServerBuilder {
         self
     }
 
+    /// The execution budget of one tenant read; `0` turns it off. Left
+    /// alone, the node's ten-second default applies.
+    pub fn read_maximum_ms(mut self, maximum: u64) -> Self {
+        self.read_maximum_ms = Some(maximum);
+
+        self
+    }
+
     /// Makes this node a replica. It follows an unreachable master, which is
     /// exactly what the read-only and bootstrapping guards need: the node
     /// must refuse writes without ever succeeding at replication.
@@ -364,6 +374,10 @@ impl TestServerBuilder {
 
         if let Some(maximum) = self.date_filter_maximum_ms {
             toml_text.push_str(&format!("date_filter_maximum_ms = {}\n", maximum));
+        }
+
+        if let Some(maximum) = self.read_maximum_ms {
+            toml_text.push_str(&format!("read_maximum_ms = {}\n", maximum));
         }
 
         if let Some(url) = &self.hooks_url {

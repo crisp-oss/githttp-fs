@@ -26,6 +26,7 @@
 //!
 //! Module map (see each module's own doc for details):
 //!
+//! - [`budget`] — the execution budget of one tenant read
 //! - [`config`] — TOML config types and startup validation
 //! - [`state`] — shared application state and per-tenant write locks
 //! - [`error`] — the single `AppError` type and its HTTP mapping
@@ -41,6 +42,7 @@
 //! - [`util`] — `spawn_blocking` wrapper and constant-time comparison
 //! - [`validate`] — sanitisation of all user-supplied identifiers and paths
 
+mod budget;
 mod checkout;
 mod config;
 mod dates;

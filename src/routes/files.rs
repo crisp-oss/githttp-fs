@@ -553,21 +553,26 @@ pub async fn list_files(
 
     let tenant_id_for_task = tenant_id.clone();
 
-    let listing = run_tenant_read(&repo_path.clone(), &tenant_id, move || {
-        git::GitFiles::list_files(
-            &repo_path,
-            &tenant_id_for_task,
-            path_prefix.as_deref(),
-            maximum_depth,
-            include_hidden_files,
-            file_name_starts_with.as_deref(),
-            file_paths.as_deref(),
-            date_filter,
-            order_options,
-            page,
-            per_page,
-        )
-    })
+    let listing = run_tenant_read(
+        &repo_path.clone(),
+        &tenant_id,
+        state.config.limits.read_budget(),
+        move || {
+            git::GitFiles::list_files(
+                &repo_path,
+                &tenant_id_for_task,
+                path_prefix.as_deref(),
+                maximum_depth,
+                include_hidden_files,
+                file_name_starts_with.as_deref(),
+                file_paths.as_deref(),
+                date_filter,
+                order_options,
+                page,
+                per_page,
+            )
+        },
+    )
     .await?;
 
     tracing::debug!(tenant_id = %tenant_id, page = page, returned = listing.nodes.len(), has_more = listing.has_more, partial = listing.partial, "list files tree response ready");
@@ -640,16 +645,21 @@ pub async fn count_files(
 
     let tenant_id_for_task = tenant_id.clone();
 
-    let counts = run_tenant_read(&repo_path.clone(), &tenant_id, move || {
-        git::GitFiles::count_files(
-            &repo_path,
-            &tenant_id_for_task,
-            path_prefix.as_deref(),
-            maximum_depth,
-            include_hidden_files,
-            restrict_file_extensions.as_deref(),
-        )
-    })
+    let counts = run_tenant_read(
+        &repo_path.clone(),
+        &tenant_id,
+        state.config.limits.read_budget(),
+        move || {
+            git::GitFiles::count_files(
+                &repo_path,
+                &tenant_id_for_task,
+                path_prefix.as_deref(),
+                maximum_depth,
+                include_hidden_files,
+                restrict_file_extensions.as_deref(),
+            )
+        },
+    )
     .await?;
 
     tracing::debug!(tenant_id = %tenant_id, files = counts.files, directories = counts.directories, "count files response ready");
@@ -741,15 +751,20 @@ pub async fn read_file(
     let file_path_for_task = file_path.clone();
     let tenant_id_for_task = tenant_id.clone();
 
-    let file = run_tenant_read(&repo_path.clone(), &tenant_id, move || {
-        git::GitFiles::read_file(
-            &repo_path,
-            &tenant_id_for_task,
-            &file_path_for_task,
-            &seek,
-            dates,
-        )
-    })
+    let file = run_tenant_read(
+        &repo_path.clone(),
+        &tenant_id,
+        state.config.limits.read_budget(),
+        move || {
+            git::GitFiles::read_file(
+                &repo_path,
+                &tenant_id_for_task,
+                &file_path_for_task,
+                &seek,
+                dates,
+            )
+        },
+    )
     .await?;
 
     Ok(Json(ReadFileResponse {
@@ -861,14 +876,19 @@ pub async fn batch_read_files(
 
     let tenant_id_for_task = tenant_id.clone();
 
-    let contents = run_tenant_read(&repo_path.clone(), &tenant_id, move || {
-        git::GitFiles::batch_read_files(
-            &repo_path,
-            &tenant_id_for_task,
-            &file_reads_for_task,
-            dates,
-        )
-    })
+    let contents = run_tenant_read(
+        &repo_path.clone(),
+        &tenant_id,
+        state.config.limits.read_budget(),
+        move || {
+            git::GitFiles::batch_read_files(
+                &repo_path,
+                &tenant_id_for_task,
+                &file_reads_for_task,
+                dates,
+            )
+        },
+    )
     .await?;
 
     let files: Vec<Option<BatchReadFileResponse>> = file_reads
@@ -927,9 +947,12 @@ pub async fn file_exists(
 
     let tenant_id_for_task = tenant_id.clone();
 
-    let kind = run_tenant_read(&repo_path.clone(), &tenant_id, move || {
-        git::GitFiles::path_kind(&repo_path, &tenant_id_for_task, &file_path_for_task)
-    })
+    let kind = run_tenant_read(
+        &repo_path.clone(),
+        &tenant_id,
+        state.config.limits.read_budget(),
+        move || git::GitFiles::path_kind(&repo_path, &tenant_id_for_task, &file_path_for_task),
+    )
     .await?;
 
     match kind {

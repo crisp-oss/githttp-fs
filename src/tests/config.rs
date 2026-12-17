@@ -55,6 +55,10 @@ fn optional_sections_collapse_to_their_defaults() {
         config.limits.date_filter_maximum_ms, 10_000,
         "a date filter's history walk is timed out of the box"
     );
+    assert_eq!(
+        config.limits.read_maximum_ms, 10_000,
+        "a read is timed out of the box"
+    );
 
     assert!(config.maintenance.enabled);
     assert_eq!(config.maintenance.delay_secs, 86_400);
@@ -349,4 +353,16 @@ fn the_shipped_standalone_config_opens_no_replication_surface() {
     let config: Config = toml::from_str(&raw).expect("config.toml does not parse");
 
     assert!(config.replication.is_none());
+}
+
+#[test]
+fn a_zero_read_budget_is_the_timer_turned_off() {
+    // Zero is how an operator asks for reads that always run to completion.
+    let (_store, server) = server_section();
+
+    let config = parse(&format!("{}\n[limits]\nread_maximum_ms = 0\n", server));
+
+    assert_eq!(config.limits.read_maximum_ms, 0);
+    assert!(config.limits.read_budget().is_none());
+    assert!(config.validate().is_ok());
 }

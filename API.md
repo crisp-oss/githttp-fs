@@ -25,10 +25,12 @@ All routes are prefixed `/v1` and require `Authorization: Bearer <api_key>` — 
 | `PUT` | `/v1/:collection_id/:tenant_id/order` and `/v1/:collection_id/:tenant_id/order/*path` | Replace a directory's file order; hidden (dot-prefixed) entries are a `400` unless the body sets `allow_hidden_files: true` |
 | `DELETE` | `/v1/:collection_id/:tenant_id/order` and `/v1/:collection_id/:tenant_id/order/*path` | Drop a directory's file order, reverting it to the default listing order |
 | `POST` | `/v1/:collection_id/:tenant_id/batch/replay/hook` | Reconciliation: intersect the paths a downstream mirror holds with what this server holds, and replay one hook per file on the side `direction` selects — `delete` fires `file.deleted` for everything *outside* the intersection, `create` fires `file.created` for everything *inside* it. Every directory in scope that holds a file order index then gets one `order.updated`, after all file events. Optionally scoped and throttled. Commits nothing |
-| `GET` | `/v1/:collection_id/:tenant_id/commits?page=&per_page=&file_path=&include_statistics=` | List commits, paginated (default 100, max 500); optional `file_path` filters to commits touching that file, following renames backward; optional `include_statistics` adds per-commit insertion/deletion/files-changed counts |
+| `GET` | `/v1/:collection_id/:tenant_id/commits?page=&per_page=&file_path=&include_statistics=` | List commits newest first, paginated (default 100, max 500); optional `file_path` filters to commits touching that file, following renames backward; optional `include_statistics` adds per-commit insertion/deletion/files-changed counts |
 | `GET` | `/v1/:collection_id/:tenant_id/commits/:sha` | Commit detail with per-file diffs and snapshots |
 | `POST` | `/v1/:collection_id/:tenant_id/commits/:sha/revert` | Revert a commit |
 | `POST` | `/v1/:collection_id/:tenant_id/commits/:sha/rollback` | Roll the files that commit touched back to the state they had *at* it (point-in-time rollback) |
+
+Every read of a tenant — each `GET` under `/:collection_id/:tenant_id`, and `POST /:collection_id/:tenant_id/batch/files/read` — runs under an execution budget, `limits.read_maximum_ms` (**ten seconds by default**, `0` to turn it off). A read that spends it stops working and answers `504` with `{ "error": "read exceeded its execution budget of <n> ms" }`. Asking again will time out again: narrow the request instead (a smaller `per_page`, no `include_statistics`, an earlier page). The one exception is a date-filtered file listing, which answers `200` with `partial: true` when the budget runs out (see [the date filter](#response-shapes)). Writes have no budget.
 
 ### Public health routes
 
@@ -294,7 +296,7 @@ Byte-identical to what peers read from `/_replication/health` with the replicati
 }
 ```
 
-`partial` says whether entries are missing from the answer. It is `false` on every listing but one: a date-filtered listing whose history walk spent the `limits.date_filter_maximum_ms` safety timer (ten seconds by default — see below). Read it as the opposite of `has_more`: `has_more` promises there is another page to ask for, `partial` warns that asking again changes nothing — the answer is short because the server stopped looking, and only a narrower request or a larger budget will fill it in.
+`partial` says whether entries are missing from the answer. It is `false` on every listing but one: a date-filtered listing whose history walk spent the `limits.date_filter_maximum_ms` safety timer (ten seconds by default — see below), or the read's own `limits.read_maximum_ms` budget, whichever runs out first. Read it as the opposite of `has_more`: `has_more` promises there is another page to ask for, `partial` warns that asking again changes nothing — the answer is short because the server stopped looking, and only a narrower request or a larger budget will fill it in.
 
 Directories sort before files at every level; entries within each group sort alphabetically. File sizes are intentionally not reported — the listing is served from tree objects alone and never opens a single blob. Pagination applies to the *root-level* entries of the listing (parent-based paging): each page contains up to `per_page` root nodes with their full subtrees, and directories outside the page window are never even walked. Combine with `maximum_depth` (and `prefix_path`) to bound subtree size on huge repositories.
 

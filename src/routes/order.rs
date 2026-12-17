@@ -171,9 +171,12 @@ async fn read(
 
     let tenant_id_for_task = tenant_id.clone();
 
-    let stored_order = run_tenant_read(&repo_path.clone(), &tenant_id, move || {
-        git::GitOrder::read_order(&repo_path, &tenant_id_for_task, &directory_for_task)
-    })
+    let stored_order = run_tenant_read(
+        &repo_path.clone(),
+        &tenant_id,
+        state.config.limits.read_budget(),
+        move || git::GitOrder::read_order(&repo_path, &tenant_id_for_task, &directory_for_task),
+    )
     .await?;
 
     Ok((

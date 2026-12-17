@@ -20,6 +20,7 @@ src/
   hooks.rs         — async hook delivery with exponential backoff retry
   middleware.rs    — Bearer API key guard (axum middleware)
   seek.rs          — SeekOptions: line-based content windowing for file reads
+  budget.rs        — read execution budget (`limits.read_maximum_ms`): thread-local deadline checked by git walks
   order.rs         — per-directory file order index: format, path rules, validation
   dates.rs         — per-directory file dates index (`.dates.json`): format, rules; kept by `GitDates::stamp` on every commit
   reserved.rs      — what the order and dates indexes share: reserved names, index paths, path splitting

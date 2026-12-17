@@ -125,6 +125,7 @@ Use the sample [config.toml](https://github.com/crisp-oss/githttp-fs/blob/master
 * `allowed_extensions` (type: _array[string]_, allowed: file extensions eg. `["md", "mdx"]`, default: none) — Optional whitelist of file extensions accepted for file writes and move destinations; when unset, all extensions are accepted
 * `batch_read_maximum_files` (type: _integer_, allowed: any number above zero, default: `100`) — Maximum number of files one batch read request may ask for; larger requests are rejected
 * `date_filter_maximum_ms` (type: _integer_, allowed: any number, default: `10000`) — Safety timer, in milliseconds, on the commit-history walk a date-filtered file listing runs; a listing that exhausts it answers with the entries it had dated by then, flagged `partial`, and `0` turns the timer off so the walk always runs to completion
+* `read_maximum_ms` (type: _integer_, allowed: any number, default: `10000`) — Execution budget, in milliseconds, of one tenant read (every `GET` on a tenant, and the batch file read); a read that spends it stops working and answers `504`, and `0` turns the budget off; writes are never cut short
 
 **[hooks]**
 

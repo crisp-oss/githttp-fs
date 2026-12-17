@@ -57,6 +57,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use crate::budget;
 use crate::dates;
 use crate::error::AppError;
 use crate::order;
@@ -414,6 +415,10 @@ impl GitUtils {
         };
 
         for (index, delta) in diff.deltas().enumerate() {
+            // One patch per file is the unit of work: a commit touching
+            // thousands of files is the costly case for every caller.
+            budget::check()?;
+
             let on_index = [delta.old_file().path(), delta.new_file().path()]
                 .into_iter()
                 .flatten()
@@ -434,6 +439,29 @@ impl GitUtils {
         }
 
         Ok(statistics)
+    }
+
+    /// A walk of HEAD's history, newest first, that yields commits as it
+    /// reads them.
+    ///
+    /// Any sort mode but `NONE` makes libgit2 read the *whole* history before
+    /// yielding the first commit (`git_revwalk_sorting` sets `limited`, and
+    /// `prepare_walk` then runs `limit_list`), so a page of a long history
+    /// would cost the entire history on every request, and a date filter that
+    /// dates its files in the first few commits would still read them all. Every commit this
+    /// server writes has exactly one parent, so the first-parent chain is the
+    /// whole history and it already is newest-first — the same order a
+    /// `TIME | TOPOLOGICAL` sort gives a linear history. `simplify_first_parent`
+    /// keeps that order well-defined should a merge ever be committed into a
+    /// store by hand.
+    fn history_walk(repo: &Repository) -> Result<git2::Revwalk<'_>, AppError> {
+        let mut revwalk = repo.revwalk()?;
+
+        revwalk.set_sorting(Sort::NONE)?;
+        revwalk.simplify_first_parent()?;
+        revwalk.push_head()?;
+
+        Ok(revwalk)
     }
 
     /// Builds the git author/committer signature from the caller-supplied
@@ -2685,12 +2713,18 @@ impl GitFiles {
     ) -> Result<(HashMap<String, DateTime<Utc>>, bool), AppError> {
         let mut dates: HashMap<String, DateTime<Utc>> = HashMap::new();
         let mut exhausted = false;
-        let deadline = budget.map(|budget| Instant::now() + budget);
+        // The read's own deadline caps this walk too, and is spent the same
+        // way — a partial answer rather than a timeout — since this walk is
+        // the one place a short answer is already part of the contract.
+        let deadline = match (
+            budget.map(|budget| Instant::now() + budget),
+            budget::deadline(),
+        ) {
+            (Some(own), Some(read)) => Some(own.min(read)),
+            (own, read) => own.or(read),
+        };
 
-        let mut revwalk = repo.revwalk()?;
-
-        revwalk.push_head()?;
-        revwalk.set_sorting(Sort::TIME | Sort::TOPOLOGICAL)?;
+        let revwalk = GitUtils::history_walk(repo)?;
 
         // Built once and reused: the options are the same for every commit,
         // and a scoped walk would otherwise re-allocate its pathspec on each
@@ -5230,45 +5264,55 @@ impl GitCommits {
 
         let repo = GitUtils::open_tenant_repo(repo_path, tenant_id)?;
 
-        let mut revwalk = repo.revwalk()?;
-
-        revwalk.push_head()?;
-
-        // TIME | TOPOLOGICAL gives stable ordering across commits sharing a timestamp.
-        revwalk.set_sorting(Sort::TIME | Sort::TOPOLOGICAL)?;
+        let mut revwalk = GitUtils::history_walk(&repo)?;
 
         let skip_count = page.saturating_sub(1).saturating_mul(per_page);
 
         tracing::trace!(tenant_id = %tenant_id, skip_count = skip_count, per_page = per_page, "walking commit graph");
 
+        // Skipped commits are walked one by one under the read budget: a deep
+        // page costs O(skip), and that walk is the part a caller controls.
+        for _ in 0..skip_count {
+            budget::check()?;
+
+            if revwalk.next().is_none() {
+                break;
+            }
+        }
+
         // Fetch one extra to detect whether a next page exists without a full count.
         // When line stats are requested, that extra commit is diffed too — one
         // wasted diff per page is an acceptable trade for keeping this branch
         // free of a second, stats-only pass.
-        let mut commits: Vec<CommitSummary> = revwalk
-            .skip(skip_count)
-            .take(per_page + 1)
-            .filter_map(|oid_result| oid_result.ok())
-            .filter_map(|oid| repo.find_commit(oid).ok())
-            .map(|commit| {
-                let statistics = if include_statistics {
-                    Some(Self::statistics_for_commit(&repo, &commit)?)
-                } else {
-                    None
-                };
+        let mut commits: Vec<CommitSummary> = Vec::with_capacity(per_page + 1);
 
-                Ok(CommitSummary {
-                    sha: commit.id().to_string(),
-                    message: commit.message().unwrap_or("").to_string(),
-                    author: CommitAuthor {
-                        name: commit.author().name().unwrap_or("").to_string(),
-                        email: commit.author().email().unwrap_or("").to_string(),
-                    },
-                    committed_at: GitUtils::timestamp_from_git_time(commit.time()),
-                    statistics,
-                })
-            })
-            .collect::<Result<Vec<CommitSummary>, AppError>>()?;
+        for oid_result in revwalk.by_ref().take(per_page + 1) {
+            budget::check()?;
+
+            let Ok(oid) = oid_result else {
+                continue;
+            };
+            let Ok(commit) = repo.find_commit(oid) else {
+                continue;
+            };
+
+            let statistics = if include_statistics {
+                Some(Self::statistics_for_commit(&repo, &commit)?)
+            } else {
+                None
+            };
+
+            commits.push(CommitSummary {
+                sha: commit.id().to_string(),
+                message: commit.message().unwrap_or("").to_string(),
+                author: CommitAuthor {
+                    name: commit.author().name().unwrap_or("").to_string(),
+                    email: commit.author().email().unwrap_or("").to_string(),
+                },
+                committed_at: GitUtils::timestamp_from_git_time(commit.time()),
+                statistics,
+            });
+        }
 
         let has_more = commits.len() > per_page;
 
@@ -5309,10 +5353,7 @@ impl GitCommits {
 
         let repo = GitUtils::open_tenant_repo(repo_path, tenant_id)?;
 
-        let mut revwalk = repo.revwalk()?;
-
-        revwalk.push_head()?;
-        revwalk.set_sorting(Sort::TIME | Sort::TOPOLOGICAL)?;
+        let revwalk = GitUtils::history_walk(&repo)?;
 
         let skip_count = page.saturating_sub(1).saturating_mul(per_page);
         // Collect one extra beyond what we need so we can detect has_more.
@@ -5326,6 +5367,10 @@ impl GitCommits {
             if matching.len() >= need {
                 break;
             }
+
+            // A commit is the unit of work: a file with few commits makes this
+            // walk run to the root of history whatever page is asked for.
+            budget::check()?;
 
             let oid = match oid_result {
                 Ok(id) => id,
@@ -5645,7 +5690,13 @@ impl GitCommits {
         // delta by the (old oid, new oid) pair.
         let mut per_file_diffs: Vec<String> = vec![String::new(); records.len()];
 
-        diff.print(DiffFormat::Patch, |delta, _hunk, line| {
+        let printed = diff.print(DiffFormat::Patch, |delta, _hunk, line| {
+            // Returning `false` aborts the print; the budget check right
+            // after it turns that into the timeout error.
+            if budget::expired() {
+                return false;
+            }
+
             let key = (delta.old_file().id(), delta.new_file().id());
 
             if let Some(idx) = records
@@ -5666,11 +5717,16 @@ impl GitCommits {
             }
 
             true
-        })?;
+        });
+
+        budget::check()?;
+        printed?;
 
         let mut file_details: Vec<CommitFileDetail> = Vec::with_capacity(records.len());
 
         for (index, record) in records.iter().enumerate() {
+            budget::check()?;
+
             // Map git's Delta status onto the API's four change labels. The
             // catch-all arm collapses the exotic statuses (typechange,
             // copied, ...) into "updated" — for a store that only ever holds

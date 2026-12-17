@@ -23,6 +23,8 @@
 //!   entity-level problem rather than a syntax one.
 //! - The `#[from]` conversions on `Git` and `Io` are what make `?` work
 //!   directly on `git2` and `std::fs` calls throughout `git.rs`.
+//! - `ReadTimedOut` is a 504: the request was fine, the server stopped
+//!   working on it once it spent `limits.read_maximum_ms`.
 //! - Only 5xx responses are logged. 4xx responses are the *caller's*
 //!   mistake and would just generate noise at error level; the message is
 //!   already returned to them in the body.
@@ -71,6 +73,10 @@ pub enum AppError {
 
     #[error("background task failed: {0}")]
     TaskFailed(String),
+
+    /// A read spent its `limits.read_maximum_ms` budget and was stopped.
+    #[error("read exceeded its execution budget of {budget_ms} ms")]
+    ReadTimedOut { budget_ms: u64 },
 }
 
 impl IntoResponse for AppError {
@@ -92,6 +98,10 @@ impl IntoResponse for AppError {
             AppError::Git(_) | AppError::Io(_) | AppError::TaskFailed(_) => {
                 StatusCode::INTERNAL_SERVER_ERROR
             }
+
+            // The server gave up rather than failed — logged like any 5xx so
+            // an operator sees which reads hit the budget.
+            AppError::ReadTimedOut { .. } => StatusCode::GATEWAY_TIMEOUT,
         };
 
         // 5xx means *we* failed — log it so operators see it. 4xx means the
