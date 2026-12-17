@@ -65,6 +65,33 @@ use crate::reserved;
 use crate::seek::SeekFilter;
 use crate::validate;
 
+/// Largest tree object libgit2 keeps in a repository's object cache, in
+/// bytes (see [`configure_object_cache`]).
+const TREE_CACHE_OBJECT_LIMIT: usize = 16 * 1024 * 1024;
+
+/// Lets libgit2 cache tree objects of any size a tenant can reasonably hold.
+///
+/// libgit2 caches a tree only when it is at most 4 KiB — about eighty
+/// entries — so any larger directory is read and parsed again on every
+/// lookup that passes through it, within one request as much as across them.
+/// Resolving a hundred paths of a 30 000-entry directory (a batch read) then
+/// parses that directory a hundred times: half a second, where caching it
+/// costs one parse. The total stays bounded by libgit2's process-wide cache
+/// budget (256 MiB by default), which evicts as it always did; only the
+/// per-object ceiling for trees is raised. Called once, from `main`, before
+/// any repository is opened.
+pub fn configure_object_cache() {
+    // Safety: a process-wide libgit2 option, set at boot while no other
+    // thread uses libgit2.
+    let outcome = unsafe {
+        git2::opts::set_cache_object_limit(git2::ObjectType::Tree, TREE_CACHE_OBJECT_LIMIT)
+    };
+
+    if let Err(err) = outcome {
+        tracing::warn!(error = %err, "could not raise the tree object cache limit");
+    }
+}
+
 /// A node in the repository file tree returned by the list endpoint.
 /// Serialises with a `"type"` discriminant field so clients can distinguish
 /// files from directories without inspecting the presence of `children`.

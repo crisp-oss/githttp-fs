@@ -108,6 +108,9 @@ async fn main() {
         "starting githttp-fs"
     );
 
+    // Process-wide libgit2 settings, before any repository is opened.
+    git::configure_object_cache();
+
     // Before accepting traffic, remove any lock files left by a previous crash.
     // At this point no request can be in flight, so every lock found on disk
     // is by definition stale and safe to delete regardless of its age.
