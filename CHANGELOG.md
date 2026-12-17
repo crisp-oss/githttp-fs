@@ -1,6 +1,21 @@
 Changelog
 =========
 
+## v1.16.0
+
+### Breaking Changes
+
+* ⚠️ Every read of a tenant (each `GET` under `/v1/:collection_id/:tenant_id`, and `POST /v1/:collection_id/:tenant_id/batch/files/read`) now runs under an execution budget of ten seconds, configured by the new `limits.read_maximum_ms` key. A read that spends it stops working and answers `504` instead of running to completion however long that takes. A date-filtered file listing is the exception: it answers `200` with `partial: true` when the budget runs out first. Set the key to `0` to turn the budget off and keep the previous behaviour. Writes have no budget.
+
+### New Features
+
+* Added the `limits.read_maximum_ms` configuration key (default `10000`, `0` to disable), the execution budget of one tenant read.
+
+### Changes
+
+* The commit listing route (`GET /v1/:collection_id/:tenant_id/commits`) no longer reads a repository's whole history before answering: a page now costs the commits up to and including that page, rather than the entire history on every request. Date-filtered file listings using `include_date_type=updated` likewise stop reading history as soon as every file is dated. The order of commits is unchanged.
+* Updated all dependencies to latest.
+
 ## v1.15.4
 
 ### Changes

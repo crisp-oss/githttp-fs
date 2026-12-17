@@ -1764,26 +1764,47 @@ async fn a_date_filter_answers_in_full_under_the_default_budget() {
 #[tokio::test]
 async fn a_date_filter_that_spends_the_read_budget_answers_partially() {
     // The read budget caps the date filter's walk as well, and is spent the
-    // same way: a `200` flagged `partial`, never a `504`, since a short
-    // answer is already part of this listing's contract.
-    let server = TestServer::builder()
-        .date_filter_maximum_ms(0)
-        .read_maximum_ms(1)
-        .start()
-        .await;
+    // same way: a short listing flagged `partial`, never a timeout, since a
+    // short answer is already part of this listing's contract.
+    //
+    // Driven below the HTTP layer, under a deadline already spent: through a
+    // server, a budget small enough to cut the walk short is also small
+    // enough to be spent waiting for a blocking thread, and a read that
+    // never started answers `504` by design.
+    let server = TestServer::start().await;
 
-    seed_long_history(&server).await;
+    let commits = seed_long_history(&server).await;
 
-    let response = server
-        .get(&format!(
-            "{}/files?include_date_from=2019-01-01T00:00:00Z&include_date_to=2021-01-01T00:00:00Z&per_page=500",
-            TENANT
-        ))
-        .await;
+    let repo = server.repo_path("docs", "acme");
+    let spent = Some((
+        std::time::Instant::now(),
+        std::time::Duration::from_millis(1),
+    ));
 
-    response.expect_status(StatusCode::OK);
+    let listing = crate::budget::within(spent, || {
+        crate::git::GitFiles::list_files(
+            &repo,
+            "acme",
+            None,
+            None,
+            false,
+            None,
+            None,
+            Some(crate::git::DateFilter {
+                from: Some("2019-01-01T00:00:00Z".parse().unwrap()),
+                to: Some("2021-01-01T00:00:00Z".parse().unwrap()),
+                kind: crate::git::DateKind::Updated,
+                budget: None,
+            }),
+            None,
+            1,
+            500,
+        )
+    })
+    .expect("a spent budget makes a date-filtered listing partial, not an error");
 
-    assert_eq!(response.json()["partial"], true);
+    assert!(listing.partial);
+    assert!(listing.nodes.len() < commits);
 }
 
 #[tokio::test]
