@@ -1,6 +1,22 @@
 Changelog
 =========
 
+## v1.16.1
+
+### Changes
+
+* Diffing a single commit now costs what that commit changed rather than what the repository holds. Every write (file, folder, move, order, reorder, revert and rollback) is about ten times faster on repositories holding tens of thousands of files, and so are the commit detail route (`GET /v1/:collection_id/:tenant_id/commits/:sha`) and the commit listing route with `include_statistics=true`.
+* Date-filtered file listings (`include_date_from` / `include_date_to`) now date files by comparing the directories that hold them instead of diffing whole repositories, so they answer in a fraction of the time on large repositories and long histories.
+* The commit listing route with `file_path` walks history faster, notably on repositories holding many files.
+* History walks of one repository — the commit listing route with `file_path`, and date-filtered file listings — now run one at a time per repository. Concurrent walks of the same repository used to slow each other down until none finished within `limits.read_maximum_ms`. A walk waiting its turn counts against that same budget and answers `504` if the budget runs out first. Other reads never wait.
+* Directories holding more than about eighty entries are now cached in memory once read, so reads, batch reads, listings and history walks inside large directories no longer parse those directories again on every lookup.
+* Background maintenance no longer holds a repository's write lock while it builds its consolidated pack, so writes to that repository go on during the pass instead of waiting for it, which took tens of seconds on long histories. It still holds the lock throughout when `maintenance.destructive_prune` is enabled.
+* Writing a directory's file order (`PUT /v1/:collection_id/:tenant_id/order/*path`) now validates large orders in milliseconds, where an order of tens of thousands of entries used to take minutes.
+
+### Bug Fixes
+
+* Fixed the commit detail route (`GET /v1/:collection_id/:tenant_id/commits/:sha`) returning an empty `diff` for every file but one among files of identical content changed in the same commit, with all of their diffs attached to that one file. Large commits, such as moves of thousands of files, now also return their detail in seconds instead of minutes.
+
 ## v1.16.0
 
 ### Breaking Changes
